@@ -215,6 +215,11 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             req_to_token_pool=types.SimpleNamespace(req_to_token=None),
             runner_ids=types.SimpleNamespace(plan=self._plan),
             attn_backend="target attention",
+            sampling_pipeline=types.SimpleNamespace(
+                plan_verify=lambda batch, **kw: types.SimpleNamespace(
+                    adjust=lambda logits, draft_tokens: log("adjust")
+                )
+            ),
         )
         self.verify_out = types.SimpleNamespace(
             logits_output=types.SimpleNamespace(
@@ -292,7 +297,6 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "get_parallel": lambda: types.SimpleNamespace(tp_rank=0),
             "get_exec": lambda: graphs,
             "get_spec": lambda: self.spec,
-            "adjust_verify_logits": lambda *a, **kw: log("adjust"),
             "_prepare_dflash_draft_block_unchecked": lambda **kw: log("prepare_block"),
             "ForwardBatch": lambda **kw: log("forward_batch") or kw,
             "DFlashVerifyInput": lambda **kw: verify_input,
@@ -335,6 +339,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             is_all_greedy=False,
             need_top_k_sampling=False,
             need_top_p_sampling=False,
+            need_min_p_sampling=False,
             temperatures=torch.ones(1, 1),
             top_ks=torch.tensor([20]),
             penalizer_orchestrator=None,

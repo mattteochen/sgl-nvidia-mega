@@ -81,6 +81,8 @@ SGLANG_READS = {
     ),
     "srt/layers/layer_boundary/residual/add_norm.py": ("is_plain_add",),
     "srt/model_executor/forward_batch_info.py": ("positions", "out_cache_loc"),
+    # moved into minimax_sparse/ by sgl-project/sglang#52870
+    "srt/layers/attention/minimax_sparse/msa_v1_backend.py|"
     "srt/layers/attention/minimax_sparse_nvfp4_backend.py": ("msa_v1_decode_plan",),
     "srt/layers/attention/minimax_sparse_ops/msa_plan.py": (
         "page_table",
