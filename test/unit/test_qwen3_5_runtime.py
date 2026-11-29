@@ -1975,6 +1975,7 @@ def _gdn_prefill_state_case(monkeypatch, strided):
         prefill_graph_metadata=None,
         forward_metadata=meta,
         mis_metadata=None,
+        kernel_prefill_metadata=None,
         requires_contiguous_prefill_state=True,
         state_layer_cache=lambda _: SimpleNamespace(
             conv=(conv[0],), temporal=temporal[0]

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The MiniMax-M3.1 specs through SGLang's registry and startup checks on CPU, as the
-plugin registers them: both load under megakernel API v2 and their built objects offer
+plugin registers them: both load under megakernel API v3 and their built objects offer
 SGLang no optional entry; the documented setup passes, and every other setup is
 refused at argument resolution with each reason named."""
 
@@ -89,14 +89,14 @@ needs_host = pytest.mark.skipif(
 
 
 def test_both_specs_load_through_the_registry_and_offer_no_optional_entry():
-    """Megakernel API v2: SGLang's registry resolves the target's and the draft's
+    """Megakernel API v3: SGLang's registry resolves the target's and the draft's
     spec, and its binding reads the optional entries and graph variants of what they
     build as absent, which keeps SGLang's own draft loop and graph path. (Slot markov
     sets ``draft_sampler`` on the draft's built object at its build.)"""
     from sgl_nvidia_mega.minimax_m31.draft_step import DraftStep
     from sgl_nvidia_mega.minimax_m31.runtime.executor import MegakernelDecode
 
-    assert spec.SPEC.api_version == registry.MEGAKERNEL_API_VERSION == 2
+    assert spec.SPEC.api_version == registry.MEGAKERNEL_API_VERSION == 3
     assert spec.SPEC.max_rows == 128  # 8 verify rows a request, 16 requests
     assert spec.SPEC.requires.server_args["speculative_num_draft_tokens"] == {8}
     for architecture, want, cls in (
