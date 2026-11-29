@@ -224,8 +224,10 @@ SGLANG_MIRRORS = {
     "srt/layers/moe/moe_runner/runner.py:MoeRunner.run": "23230fc181ea929e",
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
     "fused_experts_none_to_flashinfer_trtllm_routed": "c0e95a2359e3dd45",
+    # sgl-project/sglang#50195 passes the ignored output buffer on the logits-routed
+    # path too; the routed-top-k path the slot follows already passed it
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
-    "fused_experts_none_to_flashinfer_trtllm_fp4": "9cf153ccc3beee6f",
+    "fused_experts_none_to_flashinfer_trtllm_fp4": "0dfa54f6aadafdb9",
 }
 
 logger = logging.getLogger(__name__)

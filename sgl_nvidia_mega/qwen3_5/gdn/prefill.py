@@ -77,7 +77,11 @@ SGLANG_READS = {
 SGLANG_MIRRORS = {
     # Upstream #48004 reserves staging row 0 for padding; this slot rejects strided
     # pools before writes and passes the native pool indices unchanged.
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "6d141f9de947654f",
+    # sgl-project/sglang#39595 passes the FlyDSL kernel's prefill_metadata to the
+    # extend kernel (None for others); the slot serves only the Triton kernel.
+    # sgl-project/sglang#44195 takes the FP32 track snapshot only in batch-invariant
+    # mode, which refuses the trtllm_mha attention this spec requires.
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "f63f14df0f27935b",
     "srt/layers/attention/hybrid_linear_attn_backend.py:MambaAttnBackendBase._track_mamba_state_extend": "84c447ca707eba64",
 }
 
