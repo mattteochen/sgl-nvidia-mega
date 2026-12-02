@@ -27,6 +27,9 @@ SPECS = (
     ("GlmMoeDsaForCausalLM", "sgl_nvidia_mega.glm5_3.spec:SPEC"),
     # the NextN draft (ModelConfig names a GLM draft's architecture this way)
     ("GlmMoeDsaForCausalLMNextN", "sgl_nvidia_mega.glm5_3.draft:SPEC"),
+    # GLM-5.3-Flash (hybrid KDA + DSA/MLA + 4-stream mHC + NVFP4 MoE with swiglu_limit=10.0)
+    ("Glm5NextForConditionalGeneration", "sgl_nvidia_mega.glm5_next.spec:SPEC"),
+    ("Glm5NextForConditionalGenerationNextN", "sgl_nvidia_mega.glm5_next.draft:SPEC"),
     ("MuseSparkForConditionalGeneration", "sgl_nvidia_mega.muse_spark.spec:SPEC"),
     # MiniMax-M3.1-Flash (NVFP4) and its DSpark draft
     (
