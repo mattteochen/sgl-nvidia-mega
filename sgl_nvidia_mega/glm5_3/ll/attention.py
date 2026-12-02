@@ -65,6 +65,7 @@ SGLANG_READS = {
     ),
     "srt/utils/async_probe.py": ("maybe_detect_oob",),
     "srt/layers/layernorm.py": (
+        "LayerNorm",
         "RMSNorm",
         "variance_epsilon",
         "variance_size_override",

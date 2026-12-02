@@ -190,9 +190,9 @@ WORLD_DEFAULTS = {
 # The finalize hop above the one-shot cap when it stays one-shot: 1 = FlashInfer's
 # one-shot geometry, 0 = the plain rule, 2 / 4 / 8 = that cluster.
 FINALIZE_CLUSTER = 1
-# P10: rows where the standalone quantize stays (the shared expert
-# loses its SM race against an earlier FC1): TP4 1-3 rows, TP8 11-16, 36.
-# (TP4 21 rows removed in v6: fused P10 saves ~300 us/step at K=6 bs=3.)
+# Rows where standalone NVFP4 quantization stays (shared expert loses its SM race
+# against an earlier FC1): TP4 1-3 rows, TP8 11-16, 36.
+# (TP4 21 rows uses fused AR+RMSNorm+NVFP4 quantization, saving ~300 us/step at K=6 bs=3.)
 NVFP4_SKIP_ROWS = {4: ((1, 3),), 8: ((11, 16), (36, 36))}
 
 

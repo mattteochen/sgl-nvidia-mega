@@ -312,7 +312,7 @@ class LlMoeFamily:
         # the shared expert's stream (PRIORITY_UNIT), None: each layer's alt stream
         self.shared_stream: Optional[torch.cuda.Stream] = None
         # SM103 TP4 (quarters=8, INTER=512, rows <= 8) persistent NVFP4 MoE engine
-        # + v7 Nvfp4MoePacked (quarters=8, INTER=512, 9 <= rows <= 32)
+        # + Nvfp4MoePacked (quarters=8, INTER=512, 9 <= rows <= 32)
         self.derived: Any = None
         self.tp: int = 0
         self.sm103_engine = None
