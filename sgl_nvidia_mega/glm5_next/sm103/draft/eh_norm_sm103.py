@@ -7,6 +7,7 @@ Environment controls:
   - SGLANG_OPT_EH_NORM_SM103_HALF_WARPS=4 : warps per half-CTA (2, 4, or 8; default 4)
   - SGLANG_OPT_EH_NORM_CACHE_DIR=<dir>    : override torch extension build directory
 """
+
 from __future__ import annotations
 
 import fcntl
@@ -17,16 +18,15 @@ from typing import Optional
 import torch
 from torch.utils.cpp_extension import load as _load_cpp_ext
 
+from sgl_nvidia_mega.common.jit import cache_dir
+from sgl_nvidia_mega.glm5_next import env_bool
+
 _THIS_DIR = Path(__file__).resolve().parent
 _EXT = None
 
 
 def is_eh_norm_sm103_enabled() -> bool:
-    return os.environ.get("SGLANG_OPT_EH_NORM_SM103", "0").lower() in (
-        "1",
-        "true",
-        "yes",
-    )
+    return env_bool("SGLANG_OPT_EH_NORM_SM103", default=False)
 
 
 def _load_extension(arch_override: Optional[str] = None):
@@ -44,7 +44,9 @@ def _load_extension(arch_override: Optional[str] = None):
     elif torch.cuda.is_available():
         major, minor = torch.cuda.get_device_capability()
         arch = f"sm_{major}{minor}a" if major >= 9 else f"sm_{major}{minor}"
-        compute = f"compute_{major}{minor}a" if major >= 9 else f"compute_{major}{minor}"
+        compute = (
+            f"compute_{major}{minor}a" if major >= 9 else f"compute_{major}{minor}"
+        )
     else:
         arch = "sm_103a"
         compute = "compute_103a"
@@ -54,10 +56,7 @@ def _load_extension(arch_override: Optional[str] = None):
 
     build_dir = os.environ.get("SGLANG_OPT_EH_NORM_CACHE_DIR")
     if not build_dir:
-        base = (
-            os.environ.get("TORCH_EXTENSIONS_DIR")
-            or "/tmp/sgl_nvidia_mega/ext_cache"
-        )
+        base = os.environ.get("TORCH_EXTENSIONS_DIR") or str(cache_dir() / "ext_cache")
         build_dir = str(Path(base) / f"eh_norm_sm103_{arch}")
     Path(build_dir).mkdir(parents=True, exist_ok=True)
 
@@ -84,7 +83,11 @@ def _load_extension(arch_override: Optional[str] = None):
 
 
 def prepare_eh_norm_sm103(device: Optional[torch.device] = None) -> None:
-    dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
     with torch.cuda.device(dev):
         _load_extension()
 

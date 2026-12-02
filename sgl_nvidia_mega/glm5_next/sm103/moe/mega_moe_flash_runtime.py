@@ -6,6 +6,7 @@ Environment flags:
   SGLANG_OPT_MEGA_NVFP4_MOE_FLASH=1     Enable Nvfp4MoeSmallM_Flash for M <= MAX_M
   SGLANG_OPT_MEGA_NVFP4_MOE_MAX_M=16    Max token count routed to Nvfp4MoeSmallM_Flash (<= 32)
 """
+
 from __future__ import annotations
 
 import logging
@@ -14,8 +15,9 @@ import types
 from typing import Callable, Dict, Optional, Tuple
 
 import torch
-
 from sglang.srt.layers.layer_boundary.output import DeferredFinalize
+
+from sgl_nvidia_mega.glm5_next import env_bool
 
 from . import weights as W
 from .constants import HIDDEN, NUM_EXPERTS, SWIGLU_LIMIT, TOP_K
@@ -33,19 +35,12 @@ SGLANG_READS = {
 
 logger = logging.getLogger(__name__)
 
-_RUNTIME: Optional["MegaMoeFlashRuntime"] = None
+_RUNTIME: Optional[MegaMoeFlashRuntime] = None
 _LAYOUT_VERIFIED: set[int] = set()
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
 def is_mega_nvfp4_moe_enabled() -> bool:
-    return _env_bool("SGLANG_OPT_MEGA_NVFP4_MOE_FLASH", default=False)
+    return env_bool("SGLANG_OPT_MEGA_NVFP4_MOE_FLASH", default=False)
 
 
 def mega_nvfp4_moe_max_m() -> int:
@@ -102,13 +97,17 @@ def _verify_trtllm_layout_once(device: torch.device, inter: int) -> None:
         dummy = torch.nn.Module()
         dummy.w13_weight = p(torch.cat([up, gate], dim=1).contiguous())
         dummy.w2_weight = p(w2.contiguous())
-        dummy.w13_weight_scale = p(torch.cat([up_sf, gate_sf], dim=1).view(f8).contiguous())
+        dummy.w13_weight_scale = p(
+            torch.cat([up_sf, gate_sf], dim=1).view(f8).contiguous()
+        )
         dummy.w2_weight_scale = p(w2_sf.view(f8).contiguous())
         ones = torch.ones(e, dtype=torch.float32, device=gate.device)
         dummy.w2_input_scale_quant = p(ones.clone())
         dummy.g1_alphas = p(ones.clone())
         dummy.g1_alphas_up = p(ones.clone())
-        dummy.moe_runner_config = types.SimpleNamespace(is_gated=True, activation="silu")
+        dummy.moe_runner_config = types.SimpleNamespace(
+            is_gated=True, activation="silu"
+        )
         align_fp4_moe_weights_for_flashinfer_trtllm(dummy)
         return (
             dummy.w13_weight.data,
@@ -134,8 +133,12 @@ class MegaMoeFlashRuntime:
 
         self.device = device
         self.max_m = mega_nvfp4_moe_max_m()
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-        self.nclusters = int(cutlass.utils.HardwareInfo(dev_idx).get_max_active_clusters(4))
+        dev_idx = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        self.nclusters = int(
+            cutlass.utils.HardwareInfo(dev_idx).get_max_active_clusters(4)
+        )
         # Static FP32 atomic accumulation buffer (ALWAYS zeroed in-place by consumer!)
         self.out_fp32 = torch.zeros((32, HIDDEN), dtype=torch.float32, device=device)
         self.ids_buf = torch.empty((32, TOP_K), dtype=torch.int32, device=device)
@@ -156,6 +159,7 @@ class MegaMoeFlashRuntime:
             import cutlass.cute as cute
             from cutlass import Float32, Int32, Int64
             from cutlass.cute.runtime import make_fake_stream
+
             from .routing import MoeRouteTop8_Flash
 
             z = Int64(0)
@@ -188,6 +192,7 @@ class MegaMoeFlashRuntime:
             import cutlass.cute as cute
             from cutlass import Int32, Int64
             from cutlass.cute.runtime import make_fake_stream
+
             from .engine_flash import Fp32ZeroToBf16
 
             z = Int64(0)
@@ -228,6 +233,7 @@ class MegaMoeFlashRuntime:
             import cutlass.cute as cute
             from cutlass import Float32, Int32, Int64
             from cutlass.cute.runtime import make_fake_stream
+
             from .engine_flash import Nvfp4MoeSmallM_Flash
 
             z = Int64(0)
@@ -302,7 +308,9 @@ class MegaMoeFlashRuntime:
         inter = int(layer._mega_inter)
         swiglu_limit = float(layer._mega_swiglu_limit)
         qa = _pick_q_acc(inter, m)
-        cstr = cuda.CUstream(torch.cuda.current_stream(hidden_states.device).cuda_stream)
+        cstr = cuda.CUstream(
+            torch.cuda.current_stream(hidden_states.device).cuda_stream
+        )
 
         # Quantize BF16 hidden_states -> linear-layout NVFP4 (exact FlashInfer TRT-LLM match)
         x_fp4, x_sf = quantize_hidden_states_fp4(
@@ -349,7 +357,9 @@ class MegaMoeFlashRuntime:
                 id_ptr = Int64(self.ids_buf.data_ptr())
                 wt_ptr = Int64(self.wts_buf.data_ptr())
 
-        w2_in_q = getattr(layer, "_mega_w2_input_scale_quant", layer.w2_input_scale_quant)
+        w2_in_q = getattr(
+            layer, "_mega_w2_input_scale_quant", layer.w2_input_scale_quant
+        )
         eng(
             Int64(layer.w13_weight.data.data_ptr()),
             Int64(x_fp4_u8.data_ptr()),
@@ -378,7 +388,9 @@ class MegaMoeFlashRuntime:
         from cutlass import Int32, Int64
 
         m = int(out_fp32.shape[0])
-        out_bf16 = torch.empty((m, HIDDEN), dtype=torch.bfloat16, device=out_fp32.device)
+        out_bf16 = torch.empty(
+            (m, HIDDEN), dtype=torch.bfloat16, device=out_fp32.device
+        )
         add_shared = shared_output is not None and shared_output.numel() > 0
         sh_ptr = (
             Int64(shared_output.contiguous().data_ptr()) if add_shared else Int64(0)
@@ -455,12 +467,16 @@ def prepare_nvfp4_moe_layer(layer, quant_method) -> bool:
         if w2_in_q is None:
             return False
         if w2_in_q.numel() == 1:
-            w2_in_q_vec = w2_in_q.detach().to(torch.float32).expand(NUM_EXPERTS).contiguous()
+            w2_in_q_vec = (
+                w2_in_q.detach().to(torch.float32).expand(NUM_EXPERTS).contiguous()
+            )
         elif w2_in_q.numel() == NUM_EXPERTS:
             w2_in_q_vec = w2_in_q.detach().to(torch.float32).contiguous()
         else:
             return False
-        if hasattr(layer, "g1_alphas_up") and not torch.equal(layer.g1_alphas.data, layer.g1_alphas_up.data):
+        if hasattr(layer, "g1_alphas_up") and not torch.equal(
+            layer.g1_alphas.data, layer.g1_alphas_up.data
+        ):
             return False
 
         dev = layer.w2_weight.device
@@ -486,7 +502,11 @@ def prepare_nvfp4_moe_layer(layer, quant_method) -> bool:
                 )
         return True
     except Exception as e:
-        logger.warning("Nvfp4MoeSmallM_Flash: prepare_nvfp4_moe_layer skipped: %r", e, exc_info=True)
+        logger.warning(
+            "Nvfp4MoeSmallM_Flash: prepare_nvfp4_moe_layer skipped: %r",
+            e,
+            exc_info=True,
+        )
         return False
 
 
@@ -539,7 +559,11 @@ def can_run_mega_nvfp4_moe(
             return False
         topk = getattr(moe_module, "topk", None)
         tc = getattr(topk, "topk_config", None) if topk is not None else None
-        n_grp = getattr(tc, "num_expert_group", None) if tc is not None else getattr(topk, "num_expert_group", None)
+        n_grp = (
+            getattr(tc, "num_expert_group", None)
+            if tc is not None
+            else getattr(topk, "num_expert_group", None)
+        )
         if n_grp is not None and int(n_grp) > 1:
             return False
         return True

@@ -17,6 +17,7 @@ Environment flags:
   SGLANG_OPT_ONESHOT_AR_MHC_TP8_MODE=0  0=MCAST_1SHOT (default), 1=UNICAST_1SHOT
   SGLANG_OPT_ONESHOT_AR_MHC_CACHE_DIR   Override compiled extension cache directory
 """
+
 from __future__ import annotations
 
 import fcntl
@@ -28,6 +29,9 @@ from typing import List, Optional, Tuple
 import torch
 import torch.distributed as dist
 from torch.utils.cpp_extension import load as _load_cpp_ext
+
+from sgl_nvidia_mega.common.jit import cache_dir
+from sgl_nvidia_mega.glm5_next import env_bool
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
@@ -46,7 +50,7 @@ logger = logging.getLogger(__name__)
 _THIS_DIR = Path(__file__).resolve().parent
 _EXT_IPC = None
 _EXT_TP8 = None
-_RUNTIME: Optional["OneshotArMhcRuntime"] = None
+_RUNTIME: Optional[OneshotArMhcRuntime] = None
 
 ONESHOT_AR_MHC_MAX_M = 32
 ONESHOT_AR_MHC_HIDDEN = 4096
@@ -55,23 +59,16 @@ ONESHOT_AR_MHC_POST_MULT = 2.0
 ONESHOT_AR_MHC_TP8_DEADLINE_NS = 10_000_000_000  # 10 s %globaltimer fail-stop
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
 def is_oneshot_ar_mhc_enabled() -> bool:
-    return _env_bool("SGLANG_OPT_ONESHOT_AR_MHC", default=False)
+    return env_bool("SGLANG_OPT_ONESHOT_AR_MHC", default=False)
 
 
 def is_defer_moe_finalize_enabled() -> bool:
-    return _env_bool("SGLANG_OPT_DEFER_MOE_FINALIZE", default=False)
+    return env_bool("SGLANG_OPT_DEFER_MOE_FINALIZE", default=False)
 
 
 def is_oneshot_ar_mhc_pdl_enabled() -> bool:
-    return _env_bool("SGLANG_OPT_ONESHOT_AR_MHC_PDL", default=True)
+    return env_bool("SGLANG_OPT_ONESHOT_AR_MHC_PDL", default=True)
 
 
 def _resolve_arch() -> str:
@@ -96,10 +93,7 @@ def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None)
     if build_dir:
         build_dir = str(Path(build_dir) / f"{name}_{arch}")
     else:
-        base = (
-            os.environ.get("TORCH_EXTENSIONS_DIR")
-            or "/tmp/sgl_nvidia_mega/ext_cache"
-        )
+        base = os.environ.get("TORCH_EXTENSIONS_DIR") or str(cache_dir() / "ext_cache")
         build_dir = str(Path(base) / f"{name}_{arch}")
     Path(build_dir).mkdir(parents=True, exist_ok=True)
 
@@ -120,7 +114,7 @@ def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None)
                     "--diag-suppress=39,161,174,177,186,940",
                 ],
                 build_directory=build_dir,
-                verbose=_env_bool("ONESHOT_AR_MHC_VERBOSE", default=False),
+                verbose=env_bool("ONESHOT_AR_MHC_VERBOSE", default=False),
             )
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
@@ -254,7 +248,9 @@ class OneshotArMhcRuntime:
             )
             local_bytes = local_handle.cpu().numpy().tobytes()
             gathered_bytes = [None] * self.tp_size
-            dist.all_gather_object(gathered_bytes, local_bytes, group=tp_group.cpu_group)
+            dist.all_gather_object(
+                gathered_bytes, local_bytes, group=tp_group.cpu_group
+            )
             all_handles = [
                 torch.frombuffer(bytearray(b), dtype=torch.uint8).clone()
                 for b in gathered_bytes
@@ -272,9 +268,7 @@ class OneshotArMhcRuntime:
         self.part_ws = torch.zeros(
             (self.max_m * 32 * 32,), dtype=torch.float32, device=self.device
         )
-        self.tickets = torch.zeros(
-            (self.max_m,), dtype=torch.int32, device=self.device
-        )
+        self.tickets = torch.zeros((self.max_m,), dtype=torch.int32, device=self.device)
         self.row_steps = torch.zeros(
             (self.max_m,), dtype=torch.int32, device=self.device
         )

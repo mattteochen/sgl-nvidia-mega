@@ -505,9 +505,7 @@ class Nvfp4MoeSmallM_Flash:
                     )
                     P.tc_fence_after()
                 if ql == 0:
-                    P.mbarrier_wait_parity(
-                        misc + B_SFX_READY + 8 * xb, (blk >> 1) & 1
-                    )
+                    P.mbarrier_wait_parity(misc + B_SFX_READY + 8 * xb, (blk >> 1) & 1)
                     P.tc_fence_after()
                 x_base = base + OFF_X + xb * X_SLOT_STRIDE
                 for c in cutlass.range_constexpr(FC1_CHUNKS):
@@ -1166,9 +1164,7 @@ class Fp32ZeroToBf16:
             f32_addr = out_fp32 + Int64(vec_idx) * 16
             bf16_addr = out_bf16 + Int64(vec_idx) * 8
             v0, v1, v2, v3 = P.ld_cg_v4_f32(f32_addr)
-            P.st_global_v4_u32(
-                f32_addr, (Uint32(0), Uint32(0), Uint32(0), Uint32(0))
-            )
+            P.st_global_v4_u32(f32_addr, (Uint32(0), Uint32(0), Uint32(0), Uint32(0)))
             if cutlass.const_expr(self.add_shared):
                 s01, s23 = P.ld_cg_v2_u32(shared_bf16 + Int64(vec_idx) * 8)
                 a0, a1 = P.bf16x2_unpack(s01)

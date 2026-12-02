@@ -195,7 +195,9 @@ class KdaClusterSplit:
         self.owned_tokens = replayssm and tokens == self.cluster
         if self.owned_tokens and not _OWNED_LOGGED:
             _OWNED_LOGGED.append(True)
-            logger.info("KdaClusterSplit: KDA cluster verify runs the token-owned prologue")
+            logger.info(
+                "KdaClusterSplit: KDA cluster verify runs the token-owned prologue"
+            )
 
     @cute.jit
     def __call__(self, *args):
@@ -230,11 +232,7 @@ class KdaClusterSplit:
             slot, conv_slot = slots[request, offset], slots[request, 0]
             writes = [slots[request, t] for t in range(T)]
 
-        padded = (
-            slot < 0
-            if (self.replayssm or self.zero_slot_valid)
-            else slot <= 0
-        )
+        padded = slot < 0 if (self.replayssm or self.zero_slot_valid) else slot <= 0
         if cutlass.const_expr(self.replayssm):
             padded = padded | (scratch_row < 0)
 
@@ -257,9 +255,7 @@ class KdaClusterSplit:
                 alloc(smem, Float32, size * T)
                 for size in (128, 128, 128, self.rows, 128, 8)
             )
-            barrier, gate_barrier = (
-                smem.allocate(cutlass.Uint64, 8) for _ in range(2)
-            )
+            barrier, gate_barrier = (smem.allocate(cutlass.Uint64, 8) for _ in range(2))
             qk_barrier = None
             if cutlass.const_expr(self.owned_tokens):
                 qk_barrier = smem.allocate(cutlass.Uint64, 8)
@@ -415,7 +411,9 @@ class KdaClusterSplit:
                                 scratch_row if self.separate_ring_index else slot
                             )
                             if partition == 0:
-                                args[20][Int64(ring_slot), head, t, thread] = BFloat16(k)
+                                args[20][Int64(ring_slot), head, t, thread] = BFloat16(
+                                    k
+                                )
                                 if thread == 0:
                                     args[22][Int64(ring_slot), head, t] = betas[t]
                             if thread < self.rows:

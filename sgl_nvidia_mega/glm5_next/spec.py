@@ -12,7 +12,6 @@ Hard precision and numerical invariants enforced by this spec:
 from __future__ import annotations
 
 import importlib.util
-import os
 
 try:
     from sglang.kernels.plugin_kernels.nvidia.spec import (
@@ -31,11 +30,21 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
-from sgl_nvidia_mega.glm5_next import ARCHITECTURE, HF_CONFIG, MODEL_TYPE, ll
+from sgl_nvidia_mega.glm5_next import (
+    ARCHITECTURE,
+    HF_CONFIG,
+    MODEL_TYPE,
+    env_bool,
+    ll,
+)
+from sgl_nvidia_mega.glm5_next.runtime import build as _runtime_build
 from sgl_nvidia_mega.glm5_next.runtime import (
-    build as _runtime_build,
     eager_steps_allowed,
+)
+from sgl_nvidia_mega.glm5_next.runtime import (
     model_disable_reasons as _runtime_model_disable_reasons,
+)
+from sgl_nvidia_mega.glm5_next.runtime import (
     slot_reasons,
 )
 from sgl_nvidia_mega.glm5_next.sm103.moe.constants import MAX_ROWS
@@ -71,7 +80,6 @@ SGLANG_READS = {
         "dsa_decode_backend",
         "speculative_algorithm",
         "speculative_eagle_topk",
-        "enable_linear_replayssm_spec",
         "disable_cuda_graph",
         "disable_decode_cuda_graph",
     ),
@@ -81,7 +89,6 @@ API_VERSION = 4
 TP_SIZES = frozenset({2, 4, 8})
 ISAS = frozenset({"sm_103"})
 
-_OFF = (None, False)
 SERVER_ARGS = {
     "kv_cache_dtype": frozenset({"fp8_e4m3"}),
     "mamba_ssm_dtype": frozenset({None, "float32"}),
@@ -143,10 +150,6 @@ def text_config_reasons(hf_config, fields=None) -> list[str]:
     return reasons
 
 
-def _env_truthy(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
-
-
 def toolchain_reasons() -> list[str]:
     """Verify required SM103 kernel toolchains and validated CuTe DSL version."""
     reasons: list[str] = []
@@ -178,7 +181,7 @@ def precision_policy_reasons() -> list[str]:
                 f"{env_name} must be 0: GLM-5.3-Flash NextN draft must preserve "
                 "pure-BF16 weights, activations, and LM head"
             )
-    if _env_truthy("SGLANG_MB16_A2A_FP8_COMBINE"):
+    if env_bool("SGLANG_MB16_A2A_FP8_COMBINE"):
         reasons.append(
             "SGLANG_MB16_A2A_FP8_COMBINE must be 0: GLM-5.3-Flash requires lossless "
             "BF16 MoE combine"
@@ -195,10 +198,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     )
     cg = getattr(cfg, "cuda_graph_config", None)
     decode_cg = getattr(cg, "decode", None) if cg is not None else None
-    if (
-        getattr(decode_cg, "backend", None) == "disabled"
-        and not eager_steps_allowed()
-    ):
+    if getattr(decode_cg, "backend", None) == "disabled" and not eager_steps_allowed():
         reasons.append(
             "decode CUDA graphs are disabled: enable full decode CUDA graphs for "
             "GLM-5.3-Flash SM103 megakernels"

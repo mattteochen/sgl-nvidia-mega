@@ -24,11 +24,12 @@ Design:
 from __future__ import annotations
 
 import logging
-import os
 from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
+
+from sgl_nvidia_mega.glm5_next import env_bool
 
 from .verify import PreparedGlmKdaVerify, select_verify_schedule
 
@@ -40,23 +41,16 @@ SGLANG_READS = {
 logger = logging.getLogger(__name__)
 
 
-def _env_flag(name: str, default: bool = False) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
 def glm53_kda_cluster_verify_enabled() -> bool:
-    return _env_flag("SGLANG_OPT_KDA_CLUSTER_VERIFY", default=False)
+    return env_bool("SGLANG_OPT_KDA_CLUSTER_VERIFY", default=False)
 
 
 def glm53_kda_cluster_fast_math() -> bool:
-    return _env_flag("SGLANG_OPT_KDA_CLUSTER_FAST_MATH", default=False)
+    return env_bool("SGLANG_OPT_KDA_CLUSTER_FAST_MATH", default=False)
 
 
 def glm53_kda_verify_fused_onorm_enabled() -> bool:
-    return _env_flag(
+    return env_bool(
         "SGLANG_OPT_KDA_VERIFY_FUSED_ONORM",
         default=glm53_kda_cluster_verify_enabled(),
     )
@@ -112,7 +106,7 @@ class KdaClusterVerifyRouter:
             glm53_kda_cluster_fast_math() if fast_math is None else bool(fast_math)
         )
         self.separate_ring_index = (
-            _env_flag("SGLANG_OPT_KDA_CLUSTER_SEPARATE_RING", default=False)
+            env_bool("SGLANG_OPT_KDA_CLUSTER_SEPARATE_RING", default=False)
             if separate_ring_index is None
             else bool(separate_ring_index)
         )
@@ -225,7 +219,11 @@ class KdaClusterVerifyRouter:
         x_v = x_v.reshape(1, total_tokens, h, 128)
         w_q, w_k, w_v = self.conv_weights_2d.split([d, d, d], dim=0)
         cs_q, cs_k, cs_v = conv_state.split([d, d, d], dim=-1)
-        cs_q, cs_k, cs_v = cs_q.transpose(-1, -2), cs_k.transpose(-1, -2), cs_v.transpose(-1, -2)
+        cs_q, cs_k, cs_v = (
+            cs_q.transpose(-1, -2),
+            cs_k.transpose(-1, -2),
+            cs_v.transpose(-1, -2),
+        )
         ic_t = conv_window.transpose(-1, -2)
         ic_q, ic_k, ic_v = ic_t.split([d, d, d], dim=-2)
         beta_3d = beta.unsqueeze(0) if beta.ndim == 2 else beta

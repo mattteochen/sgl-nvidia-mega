@@ -145,4 +145,6 @@ class MoeRouteTop8_Flash:
             if lane < TOP_K:
                 slot = Int64(n * TOP_K + lane) * 4
                 P.st_global_b32(ids_out + slot, Uint32(chosen))
-                P.st_global_b32f(weights_out + slot, P.routing_weight(scale, mine, total))
+                P.st_global_b32f(
+                    weights_out + slot, P.routing_weight(scale, mine, total)
+                )

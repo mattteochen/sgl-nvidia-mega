@@ -4,9 +4,20 @@
 
 from __future__ import annotations
 
+import os
+
 MODEL_TYPE = "glm5_next"
 ARCHITECTURE = "Glm5NextForConditionalGeneration"
 DRAFT_ARCHITECTURE = "Glm5NextForConditionalGenerationNextN"
+
+
+def env_bool(name: str, default: bool = False) -> bool:
+    """Parse a boolean environment variable (``1/true/yes/on``)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
 
 HIDDEN_SIZE = 4096
 NUM_LAYERS = 45

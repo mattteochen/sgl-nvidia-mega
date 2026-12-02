@@ -32,7 +32,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Step,
     )
 
-from sgl_nvidia_mega.glm5_next import DRAFT_ARCHITECTURE, HF_CONFIG, MODEL_TYPE
+from sgl_nvidia_mega.glm5_next import DRAFT_ARCHITECTURE, MODEL_TYPE
 from sgl_nvidia_mega.glm5_next import spec as target
 from sgl_nvidia_mega.glm5_next.runtime import active_slots
 
@@ -177,7 +177,9 @@ def _bf16_weight_reasons(model: Any) -> list[str]:
         experts = getattr(mlp, "experts", None)
         if experts is not None:
             for attr in ("w13_weight", "w2_weight"):
-                _check_tensor(f"layer[{idx}].experts.{attr}", getattr(experts, attr, None))
+                _check_tensor(
+                    f"layer[{idx}].experts.{attr}", getattr(experts, attr, None)
+                )
             for scale_attr in ("w13_weight_scale", "w2_weight_scale"):
                 if getattr(experts, scale_attr, None) is not None:
                     reasons.append(

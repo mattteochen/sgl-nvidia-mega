@@ -11,15 +11,16 @@ Independently env-gated flags (all opt-in, default off):
   SGLANG_OPT_KDA_CLUSTER_VERIFY=1       SM103 KDA cluster-split verify
   SGLANG_OPT_EH_NORM_SM103=1            Dual-half SM103 EH norm (PDL off)
 """
+
 from __future__ import annotations
 
 import logging
-import os
 from typing import Optional
 
 import torch
 import torch.nn.functional as F
 
+from sgl_nvidia_mega.glm5_next import env_bool
 from sgl_nvidia_mega.glm5_next.ll import gemm_plan
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
@@ -38,39 +39,32 @@ SGLANG_READS = {
 logger = logging.getLogger(__name__)
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
 def opt_oneshot_ar_mhc() -> bool:
-    return _env_bool("SGLANG_OPT_ONESHOT_AR_MHC", default=False)
+    return env_bool("SGLANG_OPT_ONESHOT_AR_MHC", default=False)
 
 
 def opt_defer_moe_finalize() -> bool:
-    return _env_bool("SGLANG_OPT_DEFER_MOE_FINALIZE", default=False)
+    return env_bool("SGLANG_OPT_DEFER_MOE_FINALIZE", default=False)
 
 
 def opt_flash_tgv_dispatch() -> bool:
-    return _env_bool("SGLANG_OPT_FLASH_TGV_DISPATCH", default=False)
+    return env_bool("SGLANG_OPT_FLASH_TGV_DISPATCH", default=False)
 
 
 def opt_draft_extend_row_select() -> bool:
-    return _env_bool("SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT", default=False)
+    return env_bool("SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT", default=False)
 
 
 def opt_row_parallel_eh_proj() -> bool:
-    return _env_bool("SGLANG_OPT_ROW_PARALLEL_EH_PROJ", default=False)
+    return env_bool("SGLANG_OPT_ROW_PARALLEL_EH_PROJ", default=False)
 
 
 def opt_kda_cluster_verify() -> bool:
-    return _env_bool("SGLANG_OPT_KDA_CLUSTER_VERIFY", default=False)
+    return env_bool("SGLANG_OPT_KDA_CLUSTER_VERIFY", default=False)
 
 
 def opt_eh_norm_sm103() -> bool:
-    return _env_bool("SGLANG_OPT_EH_NORM_SM103", default=False)
+    return env_bool("SGLANG_OPT_EH_NORM_SM103", default=False)
 
 
 # ---------------------------------------------------------------------------

@@ -82,7 +82,9 @@ def expected_processed(gate, up, gate_sf, up_sf, w2, w2_sf, inter: int):
     return w13, s13, w2p, s2p
 
 
-def layout_self_test(process, device, inter: int, experts: int = 3, seed: int = 1000) -> int:
+def layout_self_test(
+    process, device, inter: int, experts: int = 3, seed: int = 1000
+) -> int:
     """Verify server TRT-LLM weight processing matches expected layout byte for byte."""
     g = torch.Generator(device="cpu").manual_seed(seed)
 

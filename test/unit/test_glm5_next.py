@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -36,13 +37,30 @@ from sgl_nvidia_mega.glm5_next.sm103.kda import verify as kda_verify
 from sgl_nvidia_mega.glm5_next.sm103.mhc import api as mhc_api
 from sgl_nvidia_mega.glm5_next.sm103.moe import constants as moe_constants
 
+_ISOLATED_ENVS = (
+    plugin.PARITY_SORT_ENV,
+    runtime.SLOTS_ENV,
+    *runtime.EAGER_TEST_SWITCHES,
+    "SGLANG_MB16_A2A_FP8_COMBINE",
+    "SGLANG_OPT_ONESHOT_AR_MHC",
+    "SGLANG_OPT_DEFER_MOE_FINALIZE",
+    "SGLANG_OPT_FLASH_TGV_DISPATCH",
+    "SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT",
+    "SGLANG_OPT_ROW_PARALLEL_EH_PROJ",
+    "SGLANG_OPT_KDA_CLUSTER_VERIFY",
+    "SGLANG_OPT_EH_NORM_SM103",
+    "SGLANG_OPT_MEGA_NVFP4_MOE_FLASH",
+)
+
 
 @pytest.fixture(autouse=True)
 def registered(monkeypatch):
     monkeypatch.setattr(registry, "_REGISTRY", {})
-    monkeypatch.delenv(plugin.PARITY_SORT_ENV, raising=False)
-    monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
-    monkeypatch.delenv("SGLANG_MB16_A2A_FP8_COMBINE", raising=False)
+    # setenv before delenv guarantees monkeypatch records and restores any unset
+    # variable even if code under test mutates os.environ directly.
+    for env_name in _ISOLATED_ENVS:
+        monkeypatch.setenv(env_name, "")
+        monkeypatch.delenv(env_name, raising=False)
     plugin.register()
 
 
@@ -95,6 +113,18 @@ def test_documented_tp_topologies_are_accepted(tp_size, nnodes):
     assert _refusal(tp_size=tp_size, nnodes=nnodes) == ""
 
 
+@pytest.mark.parametrize("tp_size", [1, 16])
+def test_unsupported_tp_sizes_are_refused(tp_size):
+    msg = _refusal(tp_size=tp_size, nnodes=1)
+    assert msg != ""
+
+
+@pytest.mark.parametrize("isa", ["sm_100", "sm_107"])
+def test_unsupported_isas_are_refused(isa):
+    msg = _refusal(isa=isa)
+    assert msg != ""
+
+
 def test_wrong_swiglu_limit_is_refused():
     msg = _refusal(text={"swiglu_limit": 7.0})
     assert "swiglu_limit" in msg, msg
@@ -116,24 +146,69 @@ def test_fp8_moe_combine_env_is_refused(monkeypatch):
     assert "SGLANG_MB16_A2A_FP8_COMBINE" in msg, msg
 
 
-def test_draft_quant_envs_refuse_target_and_draft(monkeypatch):
+@pytest.mark.parametrize(
+    "env_name",
+    ("SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE", "SGLANG_GLM_NEXTN_MOE_PTPC"),
+)
+def test_draft_quant_envs_refuse_target_and_draft(monkeypatch, env_name):
     from sglang.srt.environ import envs
 
-    monkeypatch.setattr(envs.SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE, "get", lambda: True)
+    monkeypatch.setattr(getattr(envs, env_name), "get", lambda: True)
     msg = _refusal()
-    assert "SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE" in msg, msg
+    assert env_name in msg, msg
 
     hf_config = SimpleNamespace(
         model_type=MODEL_TYPE, text_config=SimpleNamespace(**HF_CONFIG)
     )
     draft_reasons = draft.SPEC.config_disable_reasons(SimpleNamespace(), hf_config)
-    assert any("SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE" in r for r in draft_reasons)
+    assert any(env_name in r for r in draft_reasons)
+
+
+def test_disabled_cuda_graphs_refused_unless_parity_switch(monkeypatch):
+    hf_config = SimpleNamespace(
+        model_type=MODEL_TYPE, text_config=SimpleNamespace(**HF_CONFIG)
+    )
+    with patch.object(spec, "toolchain_reasons", return_value=[]):
+        cfg_disabled = SimpleNamespace(
+            cuda_graph_config=SimpleNamespace(
+                decode=SimpleNamespace(backend="disabled")
+            ),
+            disable_cuda_graph=True,
+            disable_decode_cuda_graph=True,
+        )
+        reasons = spec.SPEC.config_disable_reasons(cfg_disabled, hf_config)
+        assert any("decode CUDA graphs are disabled" in r for r in reasons)
+        assert any("disable_cuda_graph" in r for r in reasons)
+        assert any("disable_decode_cuda_graph" in r for r in reasons)
+        assert spec.decode_graph_backends() == frozenset({"full"})
+
+        monkeypatch.setenv("SGLANG_NVIDIA_MEGAKERNEL_PARITY", "1")
+        assert spec.SPEC.config_disable_reasons(cfg_disabled, hf_config) == []
+        assert spec.decode_graph_backends() == frozenset({"full", "disabled"})
 
 
 def test_unknown_slot_is_refused(monkeypatch):
     monkeypatch.setenv(runtime.SLOTS_ENV, "moe_flash,nonexistent_slot")
     msg = _refusal()
     assert "nonexistent_slot" in msg, msg
+
+
+def test_empty_slots_disables_target_and_draft(monkeypatch):
+    monkeypatch.setenv(runtime.SLOTS_ENV, "")
+    assert runtime.active_slots() == frozenset()
+    assert runtime.slot_reasons() == []
+
+    ctx = SimpleNamespace(widths=(5, 10))
+    built = runtime.build(SimpleNamespace(), ctx)
+    assert built.slots == frozenset()
+    assert "no slot active" in built.summary()
+    fb = SimpleNamespace(forward_mode=SimpleNamespace(is_target_verify=lambda: True))
+    assert built.plan(torch.zeros((5,), dtype=torch.int64), fb) is None
+
+    built_draft = draft.SPEC.build(SimpleNamespace(), SimpleNamespace(), ctx)
+    assert built_draft.active is False
+    assert built_draft.widths == ()
+    assert "slot draft off" in built_draft.summary()
 
 
 def test_target_model_disable_reasons_checks_swiglu_limit():
@@ -190,34 +265,59 @@ def test_draft_model_disable_reasons_enforces_pure_bf16():
             layers=[
                 SimpleNamespace(
                     mlp=SimpleNamespace(
+                        gate_up_proj=SimpleNamespace(weight=bad_w),
+                        down_proj=SimpleNamespace(weight=bad_w),
                         experts=SimpleNamespace(
                             w13_weight=bf16_w,
                             w2_weight=bf16_w,
                             w13_weight_scale=torch.ones(1),
-                            w2_weight_scale=None,
-                        )
+                            w2_weight_scale=torch.ones(1),
+                        ),
                     )
                 )
             ],
         ),
-        lm_head=SimpleNamespace(weight=bf16_w),
+        lm_head=SimpleNamespace(weight=bad_w),
     )
     reasons = draft.SPEC.model_disable_reasons(bad_model, hf_config)
     assert any("eh_proj.weight" in r for r in reasons)
+    assert any("lm_head.weight" in r for r in reasons)
+    assert any("gate_up_proj.weight" in r for r in reasons)
+    assert any("down_proj.weight" in r for r in reasons)
     assert any("w13_weight_scale" in r for r in reasons)
+    assert any("w2_weight_scale" in r for r in reasons)
 
 
 def test_built_handles_expose_contract_surface():
-    ctx = SimpleNamespace(widths=(5, 10, 20))
+    ctx = SimpleNamespace(widths=(5, 10, 20, 64))
     built = runtime.build(SimpleNamespace(), ctx)
     assert built.speculative_runtime_hooks is None
     assert built.widths == (5, 10, 20)
     assert "slots=" in built.summary()
 
+    verify_fb = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_target_verify=lambda: True)
+    )
+    decode_fb = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_target_verify=lambda: False)
+    )
+    ids_5 = torch.zeros((5,), dtype=torch.int64)
+    ids_7 = torch.zeros((7,), dtype=torch.int64)
+
+    step = built.plan(ids_5, verify_fb)
+    assert step is not None and step.mode == "target_verify" and step.rows == 5
+    # Handback cases: PP proxy tensors, non-verify mode, or uncovered row width
+    assert built.plan(ids_5, verify_fb, pp_proxy_tensors=object()) is None
+    assert built.plan(ids_5, decode_fb) is None
+    assert built.plan(ids_7, verify_fb) is None
+    assert built.forward(step, lambda x: x + 1, 41) == 42
+
     built_draft = draft.SPEC.build(SimpleNamespace(), SimpleNamespace(), ctx)
     assert built_draft.speculative_runtime_hooks is None
     assert built_draft.active is True
     assert "pure-BF16" in built_draft.summary()
+    assert built_draft.plan(ids_5, verify_fb) is None
+    assert built_draft.forward(step, lambda x: x * 2, 21) == 42
 
 
 def test_gemm_plan_selects_tgv_for_h4096_projections():
@@ -268,3 +368,13 @@ def test_moe_and_mhc_constants_match_glm5_next():
     assert mhc_api.ONESHOT_AR_MHC_HC_MULT == 4
     assert mhc_api.ONESHOT_AR_MHC_MAX_M == 32
     assert mhc_api.is_oneshot_ar_mhc_enabled() is False
+
+
+def test_sm103_and_ll_dirs_do_not_reference_sm107():
+    pkg_root = Path(spec.__file__).resolve().parent
+    for subdir in ("ll", "sm103"):
+        for path in sorted((pkg_root / subdir).rglob("*")):
+            if path.suffix not in (".py", ".cu", ".cuh"):
+                continue
+            text = path.read_text().lower()
+            assert "sm107" not in text and "sm_107" not in text, str(path)

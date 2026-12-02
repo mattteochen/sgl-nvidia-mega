@@ -8,7 +8,7 @@ from functools import wraps
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Boolean, Float32, Float64, Int32, Int64, Uint16, Uint32, Uint64
+from cutlass import Float32, Float64, Int32, Int64, Uint16, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as nvvm
@@ -295,12 +295,20 @@ def st_global_b32f(address, value):
 
 @ptx_op()
 def st_global_v2_u32(address, a, b):
-    return "st.global.v2.u32 [$0], {$1, $2};", "l,r,r", (Int64(address), Uint32(a), Uint32(b))
+    return (
+        "st.global.v2.u32 [$0], {$1, $2};",
+        "l,r,r",
+        (Int64(address), Uint32(a), Uint32(b)),
+    )
 
 
 @ptx_op()
 def st_global_v4_u32(address, words):
-    return "st.global.v4.u32 [$0], {$1, $2, $3, $4};", "l,r,r,r,r", (Int64(address), *words)
+    return (
+        "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        (Int64(address), *words),
+    )
 
 
 @ptx_op()
@@ -354,7 +362,11 @@ def st_shared_b8(addr, value):
 
 @ptx_op()
 def st_shared_v4(addr, words):
-    return "st.shared.v4.u32 [$0], {$1, $2, $3, $4};", "r,r,r,r,r", (Int32(addr), *words)
+    return (
+        "st.shared.v4.u32 [$0], {$1, $2, $3, $4};",
+        "r,r,r,r,r",
+        (Int32(addr), *words),
+    )
 
 
 # ---------------------------------------------------------------------------- tcgen05

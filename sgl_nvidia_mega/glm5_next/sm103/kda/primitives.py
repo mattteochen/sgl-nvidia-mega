@@ -13,8 +13,8 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Uint32
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.runtime import from_dlpack, make_fake_tensor
+from cutlass.cutlass_dsl import dsl_user_op
 
 _NAMES = ("BFloat16", "Float32", "Uint8", "Uint32", "Int32", "Int64")
 _DTYPES = {getattr(torch, name.lower()): getattr(cutlass, name) for name in _NAMES}
@@ -266,7 +266,9 @@ def push_float(pointer, value, barrier, peer, when=None):
     code = f"{{ .reg .b32 dst,bar; mapa.shared::cluster.u32 dst,$0,{p}; "
     code += f"mapa.shared::cluster.u32 bar,{b},{p}; "
     guard = "" if when is None else f".reg .pred w; setp.ne.b32 w,{w},0; @w "
-    code += guard + f"st.async.shared::cluster.mbarrier::complete_tx::bytes{vector}.b32 "
+    code += (
+        guard + f"st.async.shared::cluster.mbarrier::complete_tx::bytes{vector}.b32 "
+    )
     code += f"[dst],{registers},[bar]; }}"
     constraints = "r" + ",f" * len(values) + ",r,r" + ",r" * (when is not None)
     operands = (pointer, *values, barrier, Int32(peer))

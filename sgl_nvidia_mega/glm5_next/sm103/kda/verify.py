@@ -21,7 +21,16 @@ def _cute_deps():
     from .kernel import KdaClusterSplit
     from .primitives import fake, layout, stream, to_cute
 
-    return cutlass, cute, make_fake_stream, KdaClusterSplit, fake, layout, stream, to_cute
+    return (
+        cutlass,
+        cute,
+        make_fake_stream,
+        KdaClusterSplit,
+        fake,
+        layout,
+        stream,
+        to_cute,
+    )
 
 
 def decode_conv_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -239,7 +248,9 @@ class PreparedGlmKdaVerify:
             )
         norm_w = norm_weight.detach().float().contiguous()
         if norm_w.shape != (128,):
-            raise ValueError(f"Expected norm_weight FP32[(128,)], got {tuple(norm_w.shape)}")
+            raise ValueError(
+                f"Expected norm_weight FP32[(128,)], got {tuple(norm_w.shape)}"
+            )
 
         self.weights = (
             conv_w,
