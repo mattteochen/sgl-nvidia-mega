@@ -46,7 +46,7 @@ from .moe_fold import (
     MoeFoldArNormDn,
     RmsnormFromBlockSums,
 )
-from .o_proj import ROUTER_K, OProjArConsume, OProjArProduce, router_partial_bytes
+from .o_proj import OProjArConsume, OProjArProduce, router_partial_bytes
 from .o_proj_rc import OProjArProduceRc
 from .transport import ErrorRecord, HopMailbox
 
@@ -59,7 +59,7 @@ MIN_PTX_COMPILER = (13, 2)
 #   split8dn  the deferred-norm fold runs its split form without clusters (unit
 #             moe_fold_split_dn_nc) from SPLIT8DN_MIN_ROWS rows up to the rows whose
 #             16 * rows + 8 CTAs are co-resident (4..8 on GB300); fewer rows keep the
-#             served cluster split (T90a k2 foldbench, fold -> q_a: -0.2 us at 4 rows,
+#             served cluster split (fold microbenchmark, fold -> q_a: -0.2 us at 4 rows,
 #             -1.3 at 7, -0.9 at 8, but +0.5 at 1..2 rows)
 #   late8     the normed fold above the split limit (7..8 rows) triggers its dependent
 #             after part 1
@@ -78,7 +78,9 @@ def fold_form(raw=None) -> frozenset:
     toks = frozenset(x.strip().lower() for x in raw.split(",") if x.strip())
     bad = sorted(toks - set(FOLD_FORMS))
     if bad:
-        raise ValueError(f"{FOLD_FORM_ENV}={raw!r}: unknown forms {bad} (of {FOLD_FORMS})")
+        raise ValueError(
+            f"{FOLD_FORM_ENV}={raw!r}: unknown forms {bad} (of {FOLD_FORMS})"
+        )
     return toks
 
 
@@ -93,7 +95,9 @@ def fold_units(form=None, *, world: int = WORLD, quarters: int = 4) -> dict:
         kw["quarters"] = quarters
     units = {
         "moe_fold_split": MoeFoldArNorm(split=True, **kw),
-        "moe_fold_plain": MoeFoldArNorm(split=False, trigger_late="late8" in form, **kw),
+        "moe_fold_plain": MoeFoldArNorm(
+            split=False, trigger_late="late8" in form, **kw
+        ),
         "moe_fold_split_dn": MoeFoldArNormDn(split=True, **kw),
         "moe_fold_plain_dn": MoeFoldArNormDn(split=False, **kw),
     }
@@ -102,6 +106,8 @@ def fold_units(form=None, *, world: int = WORLD, quarters: int = 4) -> dict:
             split=True, nocluster=True, **kw
         )
     return units
+
+
 # From this row count on (up to 8 rows; unset or 0: off), the o_proj hop's producer is
 # the form that stages its activations with cp.async (every copy of a thread in flight
 # at once, awaited after the epoch read's control loads are issued; the same bytes, the

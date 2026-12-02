@@ -475,7 +475,9 @@ class LlHopFamily:
                 or tuple(w.shape) != (HIDDEN, 4096)
                 or not w.is_contiguous()
             ):
-                reason = f"o_proj weight {w.dtype} {tuple(w.shape)} (need bf16 [6144, 4096])"
+                reason = (
+                    f"o_proj weight {w.dtype} {tuple(w.shape)} (need bf16 [6144, 4096])"
+                )
                 break
         if not reason:
             for layer, moe in zip(layers, is_moe):
@@ -752,7 +754,9 @@ class LlHopFamily:
         partial (zeroed in place) + optional bf16 shared partial."""
         rows = residual.shape[0]
         if df.rows != rows:
-            raise RuntimeError(f"MoE fp32 handoff of {df.rows} rows at a {rows}-row hop")
+            raise RuntimeError(
+                f"MoE fp32 handoff of {df.rows} rows at a {rows}-row hop"
+            )
         plan = self._need(
             plain_plan(self.world, rows, self.hidden, self.sm_count),
             rows,
@@ -807,9 +811,7 @@ class LlHopFamily:
         args = (rec.pq, rec.shpartials, rec.ids_fin, rec.w_fin, rec.g2s, residual)
         if dn:
             bsum = torch.empty((rows, 8), dtype=torch.float32, device=residual.device)
-            self.sm103_kernels.moe_fold_dn(
-                *args, gamma, out_res, out, bsum, site=site
-            )
+            self.sm103_kernels.moe_fold_dn(*args, gamma, out_res, out, bsum, site=site)
             return out, out_res, bsum
         self.sm103_kernels.moe_fold(*args, gamma, out_res, out, site=site)
         return out, out_res
@@ -852,7 +854,15 @@ class LlHops(HopSteps):
                 raise RuntimeError("the NVFP4 hop variant is not built")
             self.nvfp4 = True
 
-    def _hop(self, mlp_out, residual, gamma, site: int, layer_id: Optional[int] = None, step=None):
+    def _hop(
+        self,
+        mlp_out,
+        residual,
+        gamma,
+        site: int,
+        layer_id: Optional[int] = None,
+        step=None,
+    ):
         if self.use_sm103:
             if not isinstance(mlp_out, (torch.Tensor, DeferredFinalize, DeferredFp32)):
                 if (
@@ -867,9 +877,7 @@ class LlHops(HopSteps):
                     return u, out_res
                 return self.f.sm103_fold(mlp_out, residual, gamma, site=site)
             if isinstance(mlp_out, torch.Tensor):
-                return self.f.sm103_allreduce_norm(
-                    mlp_out, residual, gamma, site=site
-                )
+                return self.f.sm103_allreduce_norm(mlp_out, residual, gamma, site=site)
         if isinstance(mlp_out, DeferredFp32):
             return self.f.fp32_zero(mlp_out, residual, gamma, site=site)
         if isinstance(mlp_out, DeferredFinalize):

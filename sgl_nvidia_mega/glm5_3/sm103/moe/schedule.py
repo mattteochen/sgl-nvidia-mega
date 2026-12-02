@@ -14,7 +14,7 @@ import torch
 
 SH_CLUSTERS = 4
 
-# the shared quarter's weight in routed units in the G1 / G2 cap (served 3; T97: 2 measured faster at the D where
+# the shared quarter's weight in routed units in the G1 / G2 cap (served 3; 2 measured faster at the D where
 # the table changes, bitwise identical: only the unit-to-cluster assignment moves)
 G12_SHARED_WEIGHT = 3
 

@@ -91,6 +91,7 @@ def _midband_max_rows() -> int:
     val = int(raw or "16")
     return max(8, min(UV32_MAX_ROWS, val))
 
+
 HEAD_DIM_QK = 576  # 512 latent + 64 RoPE, one FP8 byte each
 HEAD_DIM_V = 512
 V_HEAD_DIM = 256
@@ -564,7 +565,6 @@ class SparseMlaFdFamily:
         import cutlass.cute as cute
 
         from sgl_nvidia_mega.glm5_3.attention.fused import (
-            EVICT_LAST,
             NO_SLOT,
             _prefetch_slot,
         )
@@ -573,7 +573,9 @@ class SparseMlaFdFamily:
         from sgl_nvidia_mega.glm5_3.sm103.attention.mla_uv_proj import MlaUvProj
         from sgl_nvidia_mega.glm5_3.sm103.packing import pack_uv_proj_from_w_vc
 
-        vpc = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_UV_VPC", "64") or "64")
+        vpc = int(
+            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_UV_VPC", "64") or "64"
+        )
         # Single-chunk MlaUvProj(16) fits vpc=64 (32 CTAs, zero extra weight memory);
         # 2-chunk MlaUvProj(32) needs vpc=32 to fit 228 KiB SMEM.
         mid_target = 16 if mid_max <= 16 else 32
@@ -587,7 +589,9 @@ class SparseMlaFdFamily:
         if vpc32 not in (16, 32, 64):
             raise ValueError(f"SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_UV32_VPC={vpc32}")
         stage_prefix_kb = int(
-            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_OPROJ_STAGE_PREFIX_KB", "96")
+            os.environ.get(
+                "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_OPROJ_STAGE_PREFIX_KB", "96"
+            )
             or "96"
         )
         slab_bytes = 48 * 4096 * 2  # one GEMV CTA's o_proj weight slab at TP4
@@ -905,8 +909,7 @@ class SparseMlaFdSteps:
             uv_fn = self.family.uv16_fn
             w_ptr = self.family.uv16_weights.get(attn.layer_id)
         elif (
-            9 <= rows <= self.family.uv16_mid_max
-            and self.family.uv16_fn32 is not None
+            9 <= rows <= self.family.uv16_mid_max and self.family.uv16_fn32 is not None
         ):
             uv_fn = self.family.uv16_fn32
             w_ptr = self.family.uv16_weights32.get(attn.layer_id)

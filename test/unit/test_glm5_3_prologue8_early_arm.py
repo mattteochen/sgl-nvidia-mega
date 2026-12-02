@@ -55,7 +55,11 @@ def _specs(**kw):
         ({"prologue8_early_arm": True, "prologue8_overlap": True}, False),
         ({"prologue8_overlap": True, "prologue_push": True}, False),
         (
-            {"prologue8_early_arm": True, "prologue8_overlap": True, "prologue_push": True},
+            {
+                "prologue8_early_arm": True,
+                "prologue8_overlap": True,
+                "prologue_push": True,
+            },
             True,
         ),
         (

@@ -211,7 +211,7 @@ class LazyZeroAllocator:
     paths of the stock attention bodies allocate from it; GLM-5.2's are BF16, so the
     eager zero fill only recorded a memset node per graph forward. A kernel node after a
     memset node waits for it with a plain edge, which cost 5-15 us of idle GPU per node
-    on GB300 (T81: 15 us at the target-verify graph's start, 5-6 us before each draft
+    on GB300 (measured: 15 us at the target-verify graph's start, 5-6 us before each draft
     forward's front kernel). Without the node, each first kernel follows a non-PDL
     launch (the graph's input copies, ``_small_copy_kernel``, the embedding gather), so
     its grid-dependency wait still orders it after all earlier work."""

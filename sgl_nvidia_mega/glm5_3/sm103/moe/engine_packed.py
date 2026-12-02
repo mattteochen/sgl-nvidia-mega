@@ -126,7 +126,9 @@ class Nvfp4MoePacked:
         if quarters not in (4, 8):
             raise ValueError(f"Nvfp4MoePacked: quarters {quarters} (4 or 8)")
         if q_acc not in (1, 2, 4, 8) or (quarters % q_acc) != 0:
-            raise ValueError(f"Nvfp4MoePacked: q_acc {q_acc} must divide quarters {quarters}")
+            raise ValueError(
+                f"Nvfp4MoePacked: q_acc {q_acc} must divide quarters {quarters}"
+            )
         if pre not in (1, 3):
             raise ValueError(f"Nvfp4MoePacked: pre {pre} (1 or 3)")
         self.quarters = int(quarters)
@@ -365,7 +367,10 @@ class Nvfp4MoePacked:
                         else:
                             src2 = (
                                 fc2pack
-                                + ((Int64(ei) * self.quarters + Int64(qi)) * 4 + Int64(crank))
+                                + (
+                                    (Int64(ei) * self.quarters + Int64(qi)) * 4
+                                    + Int64(crank)
+                                )
                                 * FC2_RECORD
                             )
                             for c in cutlass.range_constexpr(2):
@@ -375,7 +380,9 @@ class Nvfp4MoePacked:
                                         misc + B_EMPTY + 8 * s, ((it // RING) - 1) & 1
                                     )
                                 nbytes = BIG if c == 0 else SLOT
-                                C.mbarrier_arrive_expect_tx(misc + B_FULL + 8 * s, nbytes)
+                                C.mbarrier_arrive_expect_tx(
+                                    misc + B_FULL + 8 * s, nbytes
+                                )
                                 C.bulk_copy_g2s(
                                     base + OFF_RING + s * BIG,
                                     src2 + Int64(2 * c) * SLOT,
@@ -406,9 +413,7 @@ class Nvfp4MoePacked:
                     )
                     T.tc_fence_after()
                 if ql == 0:
-                    C.mbarrier_wait_parity(
-                        misc + B_SFX_READY + 8 * xb, (blk >> 1) & 1
-                    )
+                    C.mbarrier_wait_parity(misc + B_SFX_READY + 8 * xb, (blk >> 1) & 1)
                     T.tc_fence_after()
                 x_base = base + OFF_X + xb * X_SLOT_STRIDE
                 for c in cutlass.range(3, unroll=1):
@@ -636,8 +641,12 @@ class Nvfp4MoePacked:
             xsf_dst = x_dst + X_BYTES
 
             if tok >= 0:
-                fp4_row = x_fp4 + Int64(tok) * (HIDDEN // 2) + Int64(crank) * (K_CTA // 2)
-                sf_row = x_sf + Int64(tok) * (HIDDEN // 16) + Int64(crank) * (K_CTA // 16)
+                fp4_row = (
+                    x_fp4 + Int64(tok) * (HIDDEN // 2) + Int64(crank) * (K_CTA // 2)
+                )
+                sf_row = (
+                    x_sf + Int64(tok) * (HIDDEN // 16) + Int64(crank) * (K_CTA // 16)
+                )
                 for j in cutlass.range_constexpr(12):
                     k2 = g4 + 4 * j
                     v4 = P.ld_cg_v4_u32(fp4_row + Int64(k2) * 16)

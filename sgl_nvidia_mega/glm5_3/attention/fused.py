@@ -126,7 +126,7 @@ O_PROJ_STAGE_PREFIX_BYTES = 122_880
 # SGLANG_NVIDIA_MEGAKERNEL_GLM_NEXT_QKV_A_PREFETCH bytes of the next layer's q_a / kv_a weight.
 OPROJ_STAGE_PREFIX_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_OPROJ_STAGE_PREFIX"
 # ... applied from this row count on (fewer rows keep O_PROJ_STAGE_PREFIX_BYTES): at 4 rows the attention core is short,
-# and the longer staging delays the up-projection itself (T84: +0.9 us per layer at 4 rows, -1.5 us at 8 rows)
+# and the longer staging delays the up-projection itself (measured: +0.9 us per layer at 4 rows, -1.5 us at 8 rows)
 OPROJ_STAGE_MIN_ROWS_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_OPROJ_STAGE_MIN_ROWS"
 NEXT_QKV_A_PREFETCH_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_NEXT_QKV_A_PREFETCH"
 
@@ -158,7 +158,10 @@ _SPARSE_LL_ONE_TILE_MAX = int(os.environ.get(SPARSE_LL_ONE_TILE_MAX_ENV, "0") or
 # a phase before that phase's stores (MlaPrologue overlap16), so its row slots' latencies overlap. Same outputs.
 # Read at build.
 PROLOGUE16_OVERLAP_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_PROLOGUE16_OVERLAP"
-_PROLOGUE16_OVERLAP = os.environ.get(PROLOGUE16_OVERLAP_ENV, "0").strip() not in ("", "0")
+_PROLOGUE16_OVERLAP = os.environ.get(PROLOGUE16_OVERLAP_ENV, "0").strip() not in (
+    "",
+    "0",
+)
 # SGLANG_NVIDIA_MEGAKERNEL_GLM_PROLOGUE16_KV_SPLIT=1: the 9-16-row prologue writes the MLA / index-K rows 8..15 on
 # their own CTAs of the kv cluster (CTAs 2 / 3, idle with the target's top-k width 0) beside rows 0..7, instead of a
 # second pass of the same warps; the same outputs. Read at build.
@@ -187,20 +190,29 @@ _PROLOGUE_F32X2 = os.environ.get(PROLOGUE_F32X2_ENV, "0").strip() not in ("", "0
 # (default 9): only verify widths of n..16 rows split. Read at build.
 IDX_SPLIT_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_IDX_SPLIT"
 IDX_SPLIT_MIN_ROWS_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_IDX_SPLIT_MIN_ROWS"
-_IDX_SPLIT = (os.environ.get(IDX_SPLIT_ENV, "0").strip() or "0")
+_IDX_SPLIT = os.environ.get(IDX_SPLIT_ENV, "0").strip() or "0"
 if _IDX_SPLIT not in ("0", "1", "2"):
     raise ValueError(f"{IDX_SPLIT_ENV}={_IDX_SPLIT!r}: expected 0, 1 or 2")
 _IDX_SPLIT = int(_IDX_SPLIT)
 _IDX_SPLIT_MIN_ROWS = int(os.environ.get(IDX_SPLIT_MIN_ROWS_ENV, "9").strip() or "9")
 PROLOGUE16_ROW_NORM_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_PROLOGUE16_ROW_NORM"
 PROLOGUE16_EARLY_ARM_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_PROLOGUE16_EARLY_ARM"
-_PROLOGUE16_ROW_NORM = os.environ.get(PROLOGUE16_ROW_NORM_ENV, "0").strip() not in ("", "0")
-_PROLOGUE16_EARLY_ARM = os.environ.get(PROLOGUE16_EARLY_ARM_ENV, "0").strip() not in ("", "0")
+_PROLOGUE16_ROW_NORM = os.environ.get(PROLOGUE16_ROW_NORM_ENV, "0").strip() not in (
+    "",
+    "0",
+)
+_PROLOGUE16_EARLY_ARM = os.environ.get(PROLOGUE16_EARLY_ARM_ENV, "0").strip() not in (
+    "",
+    "0",
+)
 # SGLANG_NVIDIA_MEGAKERNEL_GLM_PROLOGUE8_EARLY_ARM=1 (with PROLOGUE8_OVERLAP and PROLOGUE_PUSH): the 8-row prologue's
 # head CTA arms its QN barrier with a CTA-scope arrive before the weight copies (MlaPrologue early_arm8), not with a
 # cluster-scope release arrive after them. Same outputs. Read at build.
 PROLOGUE8_EARLY_ARM_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_PROLOGUE8_EARLY_ARM"
-_PROLOGUE8_EARLY_ARM = os.environ.get(PROLOGUE8_EARLY_ARM_ENV, "0").strip() not in ("", "0")
+_PROLOGUE8_EARLY_ARM = os.environ.get(PROLOGUE8_EARLY_ARM_ENV, "0").strip() not in (
+    "",
+    "0",
+)
 
 
 def _env_bytes(name: str, default: int, full: int) -> int:
@@ -211,6 +223,8 @@ def _env_bytes(name: str, default: int, full: int) -> int:
     if not 0 <= value <= full:
         raise ValueError(f"{name}={raw!r}: expected 0..{full} bytes or 'full'")
     return value
+
+
 EVICT_LAST = 0
 
 Slot = Tuple[int, int, int, int, int]
@@ -224,7 +238,7 @@ def kernel_rows(rows: int) -> Optional[int]:
 
 def sparse_warps(rows: int) -> int:
     """Warps per CTA of the sparse MLA form: one CTA per SM up to 7 rows (7*16=112 CTAs
-    <= 152 SMs on GB300, covering K=6 c1), two above."""
+    <= 152 SMs on GB300, covering K=6 at concurrency=1), two above."""
     return 16 if rows <= 7 else 8
 
 
@@ -509,7 +523,9 @@ class FusedAttention(AttentionStep):
         return PrologueOut(qc, None, None, None, None)
 
     # ------------------------------------------------ the indexer-layer prologue split
-    def indexer_split(self, attn, step: StepContext, run_indexer: bool) -> Optional[str]:
+    def indexer_split(
+        self, attn, step: StepContext, run_indexer: bool
+    ) -> Optional[str]:
         """``"qkv"`` / ``"iq"`` (where P_back forks) on the layers whose prologue
         splits, else None (called for every layer: the first forward is logged)."""
         if self.front is None:
@@ -878,9 +894,7 @@ class AttentionGlue:
         self.idx_split_min_rows = _IDX_SPLIT_MIN_ROWS
         self.rope_f32 = rope_f32.pop()
         self.index_rope_f32 = index_rope_f32.pop() if index_rope_f32 else True
-        self.split_stream = (
-            torch.cuda.Stream(device=dev) if self.idx_split else None
-        )
+        self.split_stream = torch.cuda.Stream(device=dev) if self.idx_split else None
         self.last_layer_id = max(layer.self_attn.layer_id for layer in layers)
 
     def compile(self, rows: Tuple[int, ...]) -> None:
@@ -926,7 +940,9 @@ class AttentionGlue:
         if self.idx_split:
             split_rows = [m for m in sorted(rows) if self.idx_split_min_rows <= m <= 16]
             fronts = {f"front.{kernel_rows(m)}" for m in split_rows}
-            for name in [k for k in specs if k.startswith("front.") and k not in fronts]:
+            for name in [
+                k for k in specs if k.startswith("front.") and k not in fronts
+            ]:
                 del specs[name]  # no width splits at this capacity
             logger.info(
                 "NVIDIA megakernel: GLM-5.3 / GLM-5.2: indexer-layer prologue split built: "
@@ -953,7 +969,9 @@ class AttentionGlue:
                 "kv rows 8-15 on their own CTAs (%s)",
                 "target" if self.target else "draft",
             )
-        if "prologue.8" in specs and getattr(specs["prologue.8"][0], "early_arm8", False):
+        if "prologue.8" in specs and getattr(
+            specs["prologue.8"][0], "early_arm8", False
+        ):
             logger.info(
                 "NVIDIA megakernel: GLM-5.3 / GLM-5.2: 8-row MLA prologue's QN barrier "
                 "armed before its weight copies (%s=1)",
@@ -983,8 +1001,16 @@ class AttentionGlue:
                     env,
                 )
         for key_name, env, what in (
-            ("row_norm", PROLOGUE16_ROW_NORM_ENV, "q rows summed and normalized by their loading warp"),
-            ("early_arm", PROLOGUE16_EARLY_ARM_ENV, "QN barrier armed before the weight copies"),
+            (
+                "row_norm",
+                PROLOGUE16_ROW_NORM_ENV,
+                "q rows summed and normalized by their loading warp",
+            ),
+            (
+                "early_arm",
+                PROLOGUE16_EARLY_ARM_ENV,
+                "QN barrier armed before the weight copies",
+            ),
         ):
             if "prologue.16" in specs and specs["prologue.16"][1].get(key_name):
                 logger.info(
@@ -1012,7 +1038,9 @@ class AttentionGlue:
                     "epilogue-scaled q_a / kv_a projection built"
                 )
 
-    def _sparse_ll_plan(self, rows: Tuple[int, ...]) -> Dict[int, Tuple[int, Optional[int]]]:
+    def _sparse_ll_plan(
+        self, rows: Tuple[int, ...]
+    ) -> Dict[int, Tuple[int, Optional[int]]]:
         """{verify rows: (ll flash-decode CTAs per row, one-tile shared memory or
         None)} for the rows SPARSE_LL_MIN_ROWS_ENV moves to ll.sparse_mla_fd: the
         one-tile kernel up to its one-wave (spread) rows, the multi-tile kernel above;

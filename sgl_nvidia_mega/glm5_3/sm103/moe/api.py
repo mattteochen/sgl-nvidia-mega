@@ -322,8 +322,7 @@ class SmallMMoe:
         min_sh = 2 * quarters
         if shared and nclusters < min_sh:
             raise ValueError(
-                "small-M MoE: the in-engine shared expert needs "
-                f">= {min_sh} clusters"
+                f"small-M MoE: the in-engine shared expert needs >= {min_sh} clusters"
             )
         self.fn = compiled
         self.nclusters = nclusters
@@ -337,8 +336,14 @@ class SmallMMoe:
         if "g4" in compiled and self.quarters == 4:
             modes.append(("g4", S.g4_table))
         for mode, build in modes:
-            kw = sk if mode == "g4" else {**g12_schedule_knobs(mode), "quarters": self.quarters}
-            ncs = sorted({nclusters, min(nclusters, 32)}) if mode == "g1" else [nclusters]
+            kw = (
+                sk
+                if mode == "g4"
+                else {**g12_schedule_knobs(mode), "quarters": self.quarters}
+            )
+            ncs = (
+                sorted({nclusters, min(nclusters, 32)}) if mode == "g1" else [nclusters]
+            )
             for nc in ncs:
                 self.tables[(mode, nc)] = build(nc, shared, **kw).to(device)
 

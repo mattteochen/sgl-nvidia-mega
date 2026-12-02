@@ -129,9 +129,7 @@ class OProjArProduce(Transport):
             )
         if router_pos != GEMV_CTAS:
             if not router or max_rows != 8 or not 0 <= router_pos < GEMV_CTAS:
-                raise ValueError(
-                    "router_pos: 0..127, the router producer up to 8 rows"
-                )
+                raise ValueError("router_pos: 0..127, the router producer up to 8 rows")
             # opt-in form: the router CTAs are dispatched after the first router_pos
             # GEMV CTAs (the served forms keep their attributes)
             self.router_pos = router_pos
@@ -497,9 +495,7 @@ class OProjArProduce(Transport):
                 x2 = Uint32(0)
                 x3 = Uint32(0)
                 if tok:
-                    x0, x1, x2, x3 = P.ld_shared_v4_u32(
-                        xr + Uint32(1024 + 2 * 32 * st)
-                    )
+                    x0, x1, x2, x3 = P.ld_shared_v4_u32(xr + Uint32(1024 + 2 * 32 * st))
                 c0, c1, c2, c3 = P.mma_bf16_m16n8k16(
                     (c0, c1, c2, c3), (a[st, 0], b[st, 0], a[st, 1], b[st, 1]), (x0, x1)
                 )
@@ -1124,7 +1120,9 @@ class OProjArConsume(Consumer):
                 for k in cutlass.range_constexpr(6):
                     acc[k] = C.add_rn(Float32(0.0), x0[k])
         else:
-            self.poll_records(mb, buf, m, c * 256 + 2 * f, 2 * grp, tag, poisoned, x0, x1)
+            self.poll_records(
+                mb, buf, m, c * 256 + 2 * f, 2 * grp, tag, poisoned, x0, x1
+            )
             if grp > 0:
                 for k in cutlass.range_constexpr(6):
                     cs.raw[grp - 1, f, k] = x0[k]

@@ -143,9 +143,7 @@ def compile_specs(
         if f32x2:
             key["f32x2"] = True
         row_norm = bool(
-            prologue16_row_norm
-            and overlap16
-            and numerics.norm_order == "strided_8x256"
+            prologue16_row_norm and overlap16 and numerics.norm_order == "strided_8x256"
         )
         early_arm = bool(prologue16_early_arm and overlap16 and push)
         arm8 = bool(prologue8_early_arm and overlap8 and push)

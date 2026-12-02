@@ -532,9 +532,7 @@ def _group(group_name):
     return _resolve_process_group(group_name)
 
 
-def _init_mailbox(
-    tensor: torch.Tensor, max_rows: int, start: int, world: int = WORLD
-):
+def _init_mailbox(tensor: torch.Tensor, max_rows: int, start: int, world: int = WORLD):
     """Mailbox image, written with torch ops (stream-ordered): records 0; control
     block 0 except each source's ack word (``start - 1``) and the E and per-row
     E_row words (``start``), as 32-bit values."""
@@ -829,9 +827,7 @@ class Consumer(Transport):
         acc.fill(0.0)
         self.delay(mb, 2)
         if cutlass.const_expr(mb.world == 4):
-            self.poll_record_one(
-                mb, buf, m, c * 256 + 2 * f, grp, tag, poisoned, x0
-            )
+            self.poll_record_one(mb, buf, m, c * 256 + 2 * f, grp, tag, poisoned, x0)
             if grp > 0:
                 for k in cutlass.range_constexpr(6):
                     cs.raw[grp - 1, f, k] = x0[k]

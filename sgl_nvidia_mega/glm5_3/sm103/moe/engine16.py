@@ -1696,7 +1696,9 @@ class Nvfp4MoeSmallM16:
                                 raw[8 * ii + 4 + w] = hi[w]
                         else:
                             grow = self.first_row_of(rbs, n >> 2) + (n & 3)
-                            src = x + (Int64(grow) * HIDDEN + K_CTA * crank + 16 * kb) * 2
+                            src = (
+                                x + (Int64(grow) * HIDDEN + K_CTA * crank + 16 * kb) * 2
+                            )
                             lo = P.ld_cg_v4_u32(src)
                             hi = P.ld_cg_v4_u32(src + 16)
                             for w in cutlass.range_constexpr(4):

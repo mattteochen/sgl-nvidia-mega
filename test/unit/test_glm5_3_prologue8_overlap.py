@@ -71,4 +71,6 @@ def test_compile_specs_overlap8(overlap):
     for name in ("prologue.16", "prologue_end.16"):
         k, key, _ = specs[name]
         assert not k.overlap8 and "overlap8" not in key
-    assert fused.PROLOGUE8_OVERLAP_ENV == "SGLANG_NVIDIA_MEGAKERNEL_GLM_PROLOGUE8_OVERLAP"
+    assert (
+        fused.PROLOGUE8_OVERLAP_ENV == "SGLANG_NVIDIA_MEGAKERNEL_GLM_PROLOGUE8_OVERLAP"
+    )

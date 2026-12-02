@@ -326,15 +326,12 @@ class LlMoeFamily:
         self.sm103_packed_wts: Optional[torch.Tensor] = None
 
     def _compile_sm103(self) -> None:
-        want_small = (
-            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_HOP_MOE", "1") == "1"
-            and any(1 <= w <= 8 for w in self.widths)
-        )
-        want_packed = (
-            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_PACKED_MOE", "1")
-            == "1"
-            and any(9 <= w <= 32 for w in self.widths)
-        )
+        want_small = os.environ.get(
+            "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_HOP_MOE", "1"
+        ) == "1" and any(1 <= w <= 8 for w in self.widths)
+        want_packed = os.environ.get(
+            "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_PACKED_MOE", "1"
+        ) == "1" and any(9 <= w <= 32 for w in self.widths)
         if (
             (not want_small and not want_packed)
             or self.tp != 4
@@ -535,7 +532,20 @@ class LlMoeFamily:
             for qa in (1, 2):
                 k_pk = sm103_pack.Nvfp4MoePacked(quarters=quarters, q_acc=qa, pre=3)
                 a_pk = (
-                    z, z, z, z, z, z, z, one, Int32(28), z, z, z, Int32(nc_packed), fstr
+                    z,
+                    z,
+                    z,
+                    z,
+                    z,
+                    z,
+                    z,
+                    one,
+                    Int32(28),
+                    z,
+                    z,
+                    z,
+                    Int32(nc_packed),
+                    fstr,
                 )
                 pfn[f"packed_q{qa}"] = compile_cached(
                     k_pk,
@@ -601,7 +611,9 @@ class LlMoeFamily:
             PRIORITY_UNIT in units.KNOWN
             and (
                 units.enabled(PRIORITY_UNIT)
-                or os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_ALT_STREAM_PRIORITY", "0")
+                or os.environ.get(
+                    "SGLANG_NVIDIA_MEGAKERNEL_GLM_ALT_STREAM_PRIORITY", "0"
+                )
                 == "1"
             )
             and any(w <= PRIORITY_MAX_ROWS for w in self.widths)

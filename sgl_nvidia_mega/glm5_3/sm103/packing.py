@@ -44,9 +44,14 @@ def pack_uv_proj_from_w_vc(
     w_vc: torch.Tensor, values_per_cta: int = 32
 ) -> torch.Tensor:
     """Pack ``attn.w_vc`` (``[heads, 512, 256]`` BF16) into ``mla_uv_proj`` CTA tiles."""
-    if w_vc.dtype != torch.bfloat16 or w_vc.dim() != 3 or w_vc.shape[1:] != (
-        LATENT,
-        VALUE_DIM,
+    if (
+        w_vc.dtype != torch.bfloat16
+        or w_vc.dim() != 3
+        or w_vc.shape[1:]
+        != (
+            LATENT,
+            VALUE_DIM,
+        )
     ):
         raise ValueError(
             f"w_vc must be bf16 [heads, {LATENT}, {VALUE_DIM}], got {w_vc.dtype} {tuple(w_vc.shape)}"
@@ -163,9 +168,14 @@ def pack_w_uk_t(kv_b_weight: torch.Tensor, heads: int = HEADS) -> torch.Tensor:
 
 def pack_w_uk_t_from_w_kc(w_kc: torch.Tensor) -> torch.Tensor:
     """W_UK^T tiles for ``attn.mla_prologue`` from ``attn.w_kc`` (``[heads, 192, 512]`` BF16)."""
-    if w_kc.dtype != torch.bfloat16 or w_kc.dim() != 3 or w_kc.shape[1:] != (
-        NOPE,
-        LATENT,
+    if (
+        w_kc.dtype != torch.bfloat16
+        or w_kc.dim() != 3
+        or w_kc.shape[1:]
+        != (
+            NOPE,
+            LATENT,
+        )
     ):
         raise ValueError(
             f"w_kc must be bf16 [heads, {NOPE}, {LATENT}], got {w_kc.dtype} {tuple(w_kc.shape)}"

@@ -158,7 +158,9 @@ class IndexerFront:
         lane = tid % 32
         warp = tid // 32
         if warp == 0:
-            self.q_row(n, lane, q_c, q_c_stride, rows, q_norm_w, q_eps, qc_out, qc_out_stride)
+            self.q_row(
+                n, lane, q_c, q_c_stride, rows, q_norm_w, q_eps, qc_out, qc_out_stride
+            )
         else:
             # MlaPrologue.index_k_rows for one row (its LayerNorm parameters before the
             # wait, then the row)
@@ -217,7 +219,8 @@ class IndexerFront:
         for b in cutlass.range_constexpr(GROUPS):
             u.append(
                 self.pro.load16(
-                    q_c + (Int64(n) * q_c_stride + Int64((lane + 32 * b) * 8)) * 2, valid
+                    q_c + (Int64(n) * q_c_stride + Int64((lane + 32 * b) * 8)) * 2,
+                    valid,
                 )
             )
         if valid:

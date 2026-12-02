@@ -370,14 +370,17 @@ class IndexerQProj:
                 )
         if g < c_rows:
             for j in cutlass.range_constexpr(4):
-                at = s_red + ((warp * chunk_rows + g) * ROWS_PER_CTA + 8 * j + 2 * t) * 4
+                at = (
+                    s_red + ((warp * chunk_rows + g) * ROWS_PER_CTA + 8 * j + 2 * t) * 4
+                )
                 ptx.st_shared_v2_f32(at, acc[j][0], acc[j][1])
         if cutlass.const_expr(chunk_rows == 16):  # noqa: SIM102
             if g + 8 < c_rows:
                 for j in cutlass.range_constexpr(4):
                     at = (
                         s_red
-                        + ((warp * chunk_rows + g + 8) * ROWS_PER_CTA + 8 * j + 2 * t) * 4
+                        + ((warp * chunk_rows + g + 8) * ROWS_PER_CTA + 8 * j + 2 * t)
+                        * 4
                     )
                     ptx.st_shared_v2_f32(at, acc[j][2], acc[j][3])
         self.sync_partials()

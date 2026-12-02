@@ -237,9 +237,7 @@ class MoeFoldArNorm(Consumer):
     ):
         """The fold kernel's body; ``dn_bsum`` selects the deferred-norm consumer
         epilogue (``Consumer.consume_cta``)."""
-        mb = Mbox(
-            peers[: self.world], rank, self.max_rows, err_host, site, self.world
-        )
+        mb = Mbox(peers[: self.world], rank, self.max_rows, err_host, site, self.world)
         t = P.thread_index()
         bx = P.block_index()
         smem = cutlass.utils.SmemAllocator()

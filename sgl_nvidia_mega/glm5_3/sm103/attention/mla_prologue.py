@@ -69,6 +69,7 @@ from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64
 from ..primitives import ptx_core as ptx
 from ..primitives import ptx_sys
 
+
 @ptx.ptx_op()
 def _sts_v4_if(addr, words, valid):
     """``st.shared.v4.u32`` where ``valid`` holds (predicated, no branch)."""
@@ -1041,9 +1042,7 @@ class MlaPrologue:
             else:
                 part = []
                 for w in cutlass.range_constexpr(8):
-                    part.append(
-                        _lds_f32_pred(s_ssq + (w * max_rows + n) * 4, n < rows)
-                    )
+                    part.append(_lds_f32_pred(s_ssq + (w * max_rows + n) * 4, n < rows))
                 ss.append(part)
         qc_on = (qc_out != Int64(0)) & (h == 0) & (r == 0)
         for n in cutlass.range_constexpr(max_rows if self.f32x2 else 0):
@@ -1210,7 +1209,9 @@ class MlaPrologue:
                 col = idx % 64
                 row = idx // 64
                 qf = ptx.bf16_to_f32(ptx.cvt_rn_bf16_f32(ptx.add_rn(pa[k], pb[k])))
-                dst = mqa_q + Int64(row) * mqa_stride + Int64(h * MQA_DIM + r * 64 + col)
+                dst = (
+                    mqa_q + Int64(row) * mqa_stride + Int64(h * MQA_DIM + r * 64 + col)
+                )
                 ptx.st_global_u8(
                     dst,
                     cutlass.Uint16(
@@ -1853,8 +1854,7 @@ class MlaPrologue:
             for w in cutlass.range_constexpr(8):
                 p.append(
                     _lds_f32_if(
-                        s_red
-                        + (((w * 2 + n // 8) * 8 + n % 8) * RED_QB_ROW + rho) * 4,
+                        s_red + (((w * 2 + n // 8) * 8 + n % 8) * RED_QB_ROW + rho) * 4,
                         idx < 32 * rows,
                     )
                 )
@@ -1901,9 +1901,7 @@ class MlaPrologue:
             ptx.cluster_arrive_relaxed()  # exit: waited before this CTA leaves
             self.mark(11, tid)
         else:
-            rb0, rb1 = self.handoff16o(
-                base, tid, rows, r, qbs, rope_c, rope_s, inv_qs
-            )
+            rb0, rb1 = self.handoff16o(base, tid, rows, r, qbs, rope_c, rope_s, inv_qs)
             rope_b = [rb0, rb1]
         tile = warp % 4
         half = warp // 4
@@ -1968,7 +1966,9 @@ class MlaPrologue:
                 col = idx % 64
                 row = idx // 64
                 qf = ptx.bf16_to_f32(ptx.cvt_rn_bf16_f32(ptx.add_rn(pa[k], pb[k])))
-                dst = mqa_q + Int64(row) * mqa_stride + Int64(h * MQA_DIM + r * 64 + col)
+                dst = (
+                    mqa_q + Int64(row) * mqa_stride + Int64(h * MQA_DIM + r * 64 + col)
+                )
                 ptx.st_global_u8(
                     dst,
                     cutlass.Uint16(
@@ -2265,8 +2265,7 @@ class MlaPrologue:
             for w in cutlass.range_constexpr(8):
                 p.append(
                     _lds_f32_if(
-                        s_red
-                        + (((w * 2 + n // 8) * 8 + n % 8) * RED_QB_ROW + rho) * 4,
+                        s_red + (((w * 2 + n // 8) * 8 + n % 8) * RED_QB_ROW + rho) * 4,
                         idx < 32 * c_rows,
                     )
                 )
@@ -2471,7 +2470,17 @@ class MlaPrologue:
                 ptx.st_global_u64(a + Int64(8), ptx_sys.globaltimer())
 
     @cute.jit
-    def handoff16o(self, base: Int32, tid: Int32, rows: Int32, r: Int32, qbs, rope_c, rope_s, inv_qs: Float32):
+    def handoff16o(
+        self,
+        base: Int32,
+        tid: Int32,
+        rows: Int32,
+        r: Int32,
+        qbs,
+        rope_c,
+        rope_s,
+        inv_qs: Float32,
+    ):
         """overlap16 without push: the cluster-barrier hand-off (publish, both gather
         slots' remote loads, the RoPE ranks' q_pe bytes while they are in flight, the
         local stores, done reading); returns the q_pe bytes."""
@@ -2519,9 +2528,7 @@ class MlaPrologue:
             raddr = ptx.mapa_shared_cluster(
                 base + self.off["qn"] + n * QN_STRIDE + r * 64 + c * 16, d
             )
-            ptx.st_async_v4_b32(
-                raddr, w0, w1, w2, w3, ptx.mapa_shared_cluster(qbar, d)
-            )
+            ptx.st_async_v4_b32(raddr, w0, w1, w2, w3, ptx.mapa_shared_cluster(qbar, d))
 
     @cute.jit
     def norm_words(self, raw, rr: Float32, wv):
@@ -2710,7 +2717,11 @@ class MlaPrologue:
         # kv_split: at 16 rows, CTA 0/2 (MLA) and 1/3 (index-K) split rows 0..7 / 8..15;
         # at 32 rows, even CTAs 0,2,4,6 (MLA) and odd CTAs 1,3,5,7 (index-K) run all 4
         # 8-row groups in parallel across the 8-CTA cluster.
-        nsplit = 6 if (self.kv_split and self.max_rows == 32) else (2 if self.kv_split else 0)
+        nsplit = (
+            6
+            if (self.kv_split and self.max_rows == 32)
+            else (2 if self.kv_split else 0)
+        )
         mla_grp = Int32(-1)
         idx_grp = Int32(-1)
         is_mla = r == 0

@@ -367,9 +367,7 @@ class LLAttention(AttentionStep):
         self.rows = rows
         self.forms = family.forms[rows]
         self.fold = family.fold.fold
-        self._use_sm103_front = (
-            1 <= rows <= 8 and family.sm103_front is not None
-        )
+        self._use_sm103_front = 1 <= rows <= 8 and family.sm103_front is not None
 
     def _stock_index_steps(self) -> bool:
         return not self._use_sm103_front
@@ -385,7 +383,9 @@ class LLAttention(AttentionStep):
         if t.shape[0] != self.rows:
             raise _fail(f"{what} has {t.shape[0]} rows at the {self.rows}-row width")
 
-    def _run_sm103_qkv_a(self, fn, w_ptr: int, x: torch.Tensor, dn=None, index_kw: bool = False):
+    def _run_sm103_qkv_a(
+        self, fn, w_ptr: int, x: torch.Tensor, dn=None, index_kw: bool = False
+    ):
         from cutlass import Float32, Int32, Int64
 
         from sgl_nvidia_mega.glm5_3.runtime.compile import cu_stream
@@ -422,7 +422,11 @@ class LLAttention(AttentionStep):
                 if not self._runs_indexer(attn, step):
                     if dn is not None:
                         qa_dn = self.family.sm103_front.get("qkv_a_shared_dn.8")
-                        if dn[0] != attn.layer_id or qa_dn is None or not la["w_qkva_s"]:
+                        if (
+                            dn[0] != attn.layer_id
+                            or qa_dn is None
+                            or not la["w_qkva_s"]
+                        ):
                             raise _fail(
                                 f"layer {attn.layer_id} got deferred norm of layer {dn[0]}"
                             )
@@ -488,9 +492,7 @@ class LLAttention(AttentionStep):
             and run_indexer
             and self._runs_indexer(attn, step)
             and attn.alt_stream is not None
-            and os.environ.get(
-                "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_INDEXER_SPLIT", "1"
-            )
+            and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_INDEXER_SPLIT", "1")
             == "1"
         ):
             return "qkv"
@@ -523,9 +525,7 @@ class LLAttention(AttentionStep):
             q = self._q_b(attn, q_lora)
             q_nope, q_pe, k_pe = attn._split_q_nope_pe(q, latent_cache)
             q_nope_out = super().q_absorb(attn, q_nope, step)
-            step.q_fp8 = self.rope_cache(
-                attn, q_nope_out, q_pe, k_nope, k_pe, step
-            )
+            step.q_fp8 = self.rope_cache(attn, q_nope_out, q_pe, k_nope, k_pe, step)
         return PrologueOut(q_lora, None, None, None, None)
 
     def prologue(
@@ -586,7 +586,9 @@ class LLAttention(AttentionStep):
                     and tuple(mla.shape[1:]) == (1, MQA_DIM)
                     and mla.element_size() == 1
                 ):
-                    maybe_detect_oob(loc[:rows], 0, mla.shape[0], "ll.attention KV append")
+                    maybe_detect_oob(
+                        loc[:rows], 0, mla.shape[0], "ll.attention KV append"
+                    )
                     mqa = torch.empty(
                         (rows, HEADS, MQA_DIM), dtype=torch.float8_e4m3fn, device=dev
                     )
@@ -620,7 +622,9 @@ class LLAttention(AttentionStep):
                             ik_eps = la["ik_eps"]
                             irope = la["index_rope"].data_ptr()
                             irope_stride = la["index_rope"].stride(0)
-                    need_qc = full or (getattr(attn, "indexer", None) is not None and run_idx)
+                    need_qc = full or (
+                        getattr(attn, "indexer", None) is not None and run_idx
+                    )
                     qc = (
                         torch.empty((rows, Q_LORA), dtype=torch.bfloat16, device=dev)
                         if need_qc
@@ -631,26 +635,46 @@ class LLAttention(AttentionStep):
                     w_qb, w_uk, q_nw, kv_nw, q_eps, kv_eps, rope = p16_la
                     z64, z32 = Int64(0), Int32(0)
                     p16(
-                        Int64(base), Int64(stride),
-                        Int64(base + Q_LORA * 2), Int64(stride),
-                        Int64(base + (Q_LORA + KV_LORA) * 2), Int64(stride),
+                        Int64(base),
+                        Int64(stride),
+                        Int64(base + Q_LORA * 2),
+                        Int64(stride),
+                        Int64(base + (Q_LORA + KV_LORA) * 2),
+                        Int64(stride),
                         Int64(kw.data_ptr()) if full else z64,
                         Int64(kw.stride(0)) if full else z64,
-                        Int64(pos.data_ptr()), Int64(loc.data_ptr()),
+                        Int64(pos.data_ptr()),
+                        Int64(loc.data_ptr()),
                         Int64(loc.data_ptr()) if full else z64,
                         Int32(rows),
                         Int32(1 if full else 0),
-                        Int64(w_qb), Int64(w_uk),
-                        Int64(q_nw.data_ptr()), Int64(kv_nw.data_ptr()),
-                        Float32(q_eps), Float32(kv_eps),
-                        Int64(rope.data_ptr()), Int64(rope.stride(0)),
-                        Int64(ones), Int64(ones),
-                        Int64(ik_w), Int64(ik_b), Float32(ik_eps),
-                        Int64(irope), Int64(irope_stride),
-                        Int64(mqa.data_ptr()), Int64(mqa.stride(0)),
-                        Int64(mla.data_ptr()), Int64(mla.stride(0)), Int64(mla.stride(1)), Int64(1),
-                        Int64(idx_ptr), Int64(idx_stride), Int64(64),
-                        z64, z64, z32,
+                        Int64(w_qb),
+                        Int64(w_uk),
+                        Int64(q_nw.data_ptr()),
+                        Int64(kv_nw.data_ptr()),
+                        Float32(q_eps),
+                        Float32(kv_eps),
+                        Int64(rope.data_ptr()),
+                        Int64(rope.stride(0)),
+                        Int64(ones),
+                        Int64(ones),
+                        Int64(ik_w),
+                        Int64(ik_b),
+                        Float32(ik_eps),
+                        Int64(irope),
+                        Int64(irope_stride),
+                        Int64(mqa.data_ptr()),
+                        Int64(mqa.stride(0)),
+                        Int64(mla.data_ptr()),
+                        Int64(mla.stride(0)),
+                        Int64(mla.stride(1)),
+                        Int64(1),
+                        Int64(idx_ptr),
+                        Int64(idx_stride),
+                        Int64(64),
+                        z64,
+                        z64,
+                        z32,
                         Int64(qc.data_ptr()) if qc is not None else z64,
                         Int64(qc.stride(0)) if qc is not None else z64,
                         cu_stream(dev),
@@ -700,9 +724,7 @@ class LLAttention(AttentionStep):
             self.family.sm103_iq
             if (self._use_sm103_front and 1 <= rows <= 8)
             else (
-                self.family.sm103_iq32
-                if 9 <= rows <= self.family.iq_mid_max
-                else None
+                self.family.sm103_iq32 if 9 <= rows <= self.family.iq_mid_max else None
             )
         )
         if iq_fn is not None:
@@ -938,16 +960,12 @@ class AttentionFamily:
         mid_target = 16 if mid_max <= 16 else 32
         midband_prologue_on = (
             mid_max > 8
-            and os.environ.get(
-                "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_MIDBAND_PROLOGUE", "1"
-            )
+            and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_MIDBAND_PROLOGUE", "1")
             == "1"
         )
         midband_iq_on = (
             mid_max > 8
-            and os.environ.get(
-                "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_MIDBAND_INDEX_Q", "1"
-            )
+            and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_MIDBAND_INDEX_Q", "1")
             == "1"
         )
         has_le8 = any(1 <= m <= 8 for m in widths)
@@ -960,6 +978,7 @@ class AttentionFamily:
         ):
             return
         import dataclasses
+
         import cutlass.cute as cute
         from sglang.srt.layers.layernorm import LayerNorm
 
@@ -1077,7 +1096,9 @@ class AttentionFamily:
                         keep.append(piq)
                         entry["w_iq"] = piq.data_ptr()
                         has_iq = True
-                if (ix is None and getattr(attn, "skip_topk", False)) or (not is_target):
+                if (ix is None and getattr(attn, "skip_topk", False)) or (
+                    not is_target
+                ):
                     pks = pack_qkv_a(qkv_a_w, grid)
                     if self.derived is not None:
                         pks = self.derived.add("ll.attention.qkv_a_shared", pks)
@@ -1154,7 +1175,11 @@ class AttentionFamily:
                 qa_k = QkvAProjSmallM(QKV_A_SHAPE[0] + 160, QKV_A_SHAPE[0], grid=grid)
                 front["qkv_a.8"] = compile_cached(
                     qa_k,
-                    {"total": QKV_A_SHAPE[0] + 160, "main": QKV_A_SHAPE[0], "grid": grid},
+                    {
+                        "total": QKV_A_SHAPE[0] + 160,
+                        "main": QKV_A_SHAPE[0],
+                        "grid": grid,
+                    },
                     lambda k=qa_k, a=args["qkv_a"]: cute.compile(k, *a),
                 )
             if has_le8 and has_shared_qa:
@@ -1280,7 +1305,10 @@ class AttentionFamily:
         for a in self.attns:
             if getattr(a, "q_b_proj", None) is not None:
                 ll.build_linear("q_b", a.q_b_proj, widths, target=target, sms=sms)
-            if getattr(a, "indexer", None) is not None and getattr(a.indexer, "wq_b", None) is not None:
+            if (
+                getattr(a, "indexer", None) is not None
+                and getattr(a.indexer, "wq_b", None) is not None
+            ):
                 ll.build_linear("wq_b", a.indexer.wq_b, widths, target=target, sms=sms)
         self.kw_gemm = "; ".join(sorted(d for d in kw if d))
         self.fold = self._decide_fold(widths)

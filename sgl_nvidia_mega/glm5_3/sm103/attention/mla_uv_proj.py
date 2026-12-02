@@ -72,7 +72,9 @@ class MlaUvProj:
     stream.
     """
 
-    def __init__(self, max_rows: int, heads: int = HEADS, values_per_cta: int = VALUES_PER_CTA):
+    def __init__(
+        self, max_rows: int, heads: int = HEADS, values_per_cta: int = VALUES_PER_CTA
+    ):
         if max_rows not in MAX_ROWS:
             raise ValueError(f"max_rows must be one of {MAX_ROWS}, got {max_rows}")
         if values_per_cta not in (16, 32, 64) or VALUE_DIM % values_per_cta:

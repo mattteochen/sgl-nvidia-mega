@@ -71,10 +71,15 @@ def test_dn_fold_unit_selection():
     k = api.HopKernels({}, None, None, None, None, None, 1e-5, 1.0, split_max_rows=6)
     assert k.fold_limits() == 6
     served = {r: k.dn_fold_unit(r) for r in range(1, 9)}
-    assert served == {**{r: "moe_fold_split_dn" for r in range(1, 7)},
-                      7: "moe_fold_plain_dn", 8: "moe_fold_plain_dn"}
+    assert served == {
+        **{r: "moe_fold_split_dn" for r in range(1, 7)},
+        7: "moe_fold_plain_dn",
+        8: "moe_fold_plain_dn",
+    }
     k.form, k.split8dn_rows = frozenset({"split8dn"}), 8
     assert k.fold_limits() == (6, 8, ("split8dn",))
     opt = {r: k.dn_fold_unit(r) for r in range(1, 9)}
-    assert opt == {**{r: "moe_fold_split_dn" for r in range(1, api.SPLIT8DN_MIN_ROWS)},
-                   **{r: "moe_fold_split_dn_nc" for r in range(api.SPLIT8DN_MIN_ROWS, 9)}}
+    assert opt == {
+        **{r: "moe_fold_split_dn" for r in range(1, api.SPLIT8DN_MIN_ROWS)},
+        **{r: "moe_fold_split_dn_nc" for r in range(api.SPLIT8DN_MIN_ROWS, 9)},
+    }

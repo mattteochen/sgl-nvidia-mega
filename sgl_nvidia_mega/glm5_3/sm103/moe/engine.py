@@ -251,9 +251,7 @@ class Nvfp4MoeSmallM:
         self.sf13_per_expert = self.fc1_rows * 384
         self.sh_clusters = self.quarters
         if self.pre not in (1, 3) or (self.pre == 3 and (self.g.two and not merge)):
-            raise ValueError(
-                f"small-M MoE: pre {pre} (1, or 3 for g1 / merged g2)"
-            )
+            raise ValueError(f"small-M MoE: pre {pre} (1, or 3 for g1 / merged g2)")
 
     def knobs(self) -> dict:
         """Build-time choices beyond the unit name (compile-cache key; empty for the
@@ -628,6 +626,7 @@ class Nvfp4MoeSmallM:
                 issued = Int32(3)
             issued = cute.arch.shuffle_sync(issued, 0)
         return issued
+
     # ------------------------------------------------ warp 0: dedup, schedule, producer
     @cute.jit
     def producer_g1(

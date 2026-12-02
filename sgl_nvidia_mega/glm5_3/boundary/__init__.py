@@ -79,7 +79,9 @@ SGLANG_READS = {
 O_PROJ_IN = 2048
 TOP_K = 8  # routed experts per row
 SMALL_ROWS = 8  # mailbox instance A (instance B: 9..16 rows)
-DENSE_MAX_ROWS = 8  # plain hops on the dense layers beside the fold (up to 8 rows for K=6/7)
+DENSE_MAX_ROWS = (
+    8  # plain hops on the dense layers beside the fold (up to 8 rows for K=6/7)
+)
 # Error sites: layer * 4 + {0: o_proj, 1: MLP output, 2: final}; sites from
 # EXTERNAL_SITES on are other kernels' (named with ``HopFamily.register_sites``).
 HOPS_PER_LAYER = 4
@@ -180,7 +182,7 @@ class HopFamily:
                 # opt-in (env): the producer forms that stage with cp.async
                 specs += self.api.oproj_async_specs()
                 names |= {"o_proj_produce_as", "o_proj_produce_router_as"}
-                # engagement line (the T90a in-job gate reads it)
+                # engagement line (benchmark harnesses check it)
                 logger.info(
                     "NVIDIA megakernel: GLM-5.3 / GLM-5.2: o_proj producer stages "
                     "its activations with cp.async from %d rows",
@@ -195,7 +197,7 @@ class HopFamily:
                 )
                 specs += rf
                 names |= {sp.name for sp in rf}
-                # engagement line (the T90a in-job gate reads it)
+                # engagement line (benchmark harnesses check it)
                 logger.info(
                     "NVIDIA megakernel: GLM-5.3 / GLM-5.2: o_proj router producer "
                     "launch order %s: router CTAs after GEMV CTA position by rows %s "
@@ -269,7 +271,7 @@ class HopFamily:
             kernels.fold_limits(), what="GLM-5.3 / GLM-5.2 split-fold row limits"
         )
         if kernels.form:
-            # engagement line of the opt-in fold forms (the T90a in-job gate reads it)
+            # engagement line of the opt-in fold forms (benchmark harnesses check it)
             logger.info(
                 "NVIDIA megakernel: GLM-5.3 / GLM-5.2: MoE fold forms %s "
                 "(split / cluster-free deferred-norm split row limits %s)",

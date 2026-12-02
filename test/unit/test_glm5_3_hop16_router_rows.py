@@ -66,7 +66,9 @@ def test_router_cta_differs_only_in_the_store_mapping():
             default=len(src),
         )
         lines = src[:end].split('"""')[2].splitlines()  # after the docstring
-        return [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+        return [
+            ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")
+        ]
 
     served = body(o_proj)
     rc = body(o_proj_rc)

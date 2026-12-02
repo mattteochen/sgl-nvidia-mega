@@ -108,7 +108,7 @@ SGLANG_READS = {
         "set_written",
     ),
     # SGLANG_SPEC_DRAFT_TOPK1_SINK: the draft-decode step's sink in the forward flags
-    "srt/runtime_context.py": ("get_forward", "\"draft_topk1_sink\""),
+    "srt/runtime_context.py": ("get_forward", '"draft_topk1_sink"'),
     "kernels/ops/speculative/topk1.py": (
         "DraftTopk1Sink",
         "topk_p",
@@ -137,7 +137,11 @@ SGLANG_READS = {
         "FULL",
     ),
     "srt/speculative/eagle_info.py|srt/speculative/*.py": ("select_index",),
-    "srt/models/deepseek_v2.py": ("DeepseekV2MoE", "_enable_a2a_moe", "input_layernorm"),
+    "srt/models/deepseek_v2.py": (
+        "DeepseekV2MoE",
+        "_enable_a2a_moe",
+        "input_layernorm",
+    ),
     # the replaced model's modules and its logits processor (and the residual module
     # as the NextN model imports it)
     "srt/models/deepseek_nextn.py": (
@@ -260,7 +264,7 @@ DRAFT_FRONT_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_DRAFT_FRONT"
 ROWPAR_WORLD = 8
 ROWPAR_WINDOW = 2 * HIDDEN // ROWPAR_WORLD
 # rows from which the row-parallel front serves: at 1 row it measured no faster than the column shard
-# (T90a frontbench, GB300 TP8: +0.4 us at 1 row, -2.5 / -4.8 / -7.5 us at 2 / 4 / 8 rows)
+# (draft front microbenchmark, GB300 TP8: +0.4 us at 1 row, -2.5 / -4.8 / -7.5 us at 2 / 4 / 8 rows)
 ROWPAR_MIN_ROWS = 2
 
 
@@ -295,11 +299,23 @@ def sink_reason(sink, rows: int) -> str:
     """Why the distributed argmax cannot write ``sink`` (a ``DraftTopk1Sink``) at
     ``rows`` rows, or "" (host-only facts, fixed per captured shape)."""
     ti, tp, pos, tok = sink.topk_index, sink.topk_p, sink.positions, sink.draft_tokens
-    if ti.dtype != torch.int64 or tuple(ti.shape) != (rows, 1) or not ti.is_contiguous():
+    if (
+        ti.dtype != torch.int64
+        or tuple(ti.shape) != (rows, 1)
+        or not ti.is_contiguous()
+    ):
         return f"topk_index {tuple(ti.shape)} {ti.dtype}"
-    if tp.dtype != torch.float32 or tuple(tp.shape) != (rows, 1) or not tp.is_contiguous():
+    if (
+        tp.dtype != torch.float32
+        or tuple(tp.shape) != (rows, 1)
+        or not tp.is_contiguous()
+    ):
         return f"topk_p {tuple(tp.shape)} {tp.dtype}"
-    if pos.dtype != torch.int64 or tuple(pos.shape) != (rows,) or not pos.is_contiguous():
+    if (
+        pos.dtype != torch.int64
+        or tuple(pos.shape) != (rows,)
+        or not pos.is_contiguous()
+    ):
         return f"positions {tuple(pos.shape)} {pos.dtype}"
     if (
         tok.dtype != torch.int64
@@ -505,6 +521,7 @@ class FusedDraft:
             part, self._rp_gamma, out_res, out_norm, site=SITE_EH_NORM
         )
         return draft_attention.PreparedInput(out_norm, out_res)
+
     def _arm_attention(self, nextn) -> None:
         """Build and compile the draft layer's attention kernels; a reason on any rank
         stops every rank (the draft slot is requested)."""
