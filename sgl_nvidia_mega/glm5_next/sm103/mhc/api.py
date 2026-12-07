@@ -3,19 +3,12 @@
 """Unified runtime for fused 1-shot rotating-sentinel AllReduce + single-pass mHC:
   - TP2 / TP4: Intra-tray NVLink 1-shot rotating-sentinel IPC AllReduce
   - TP8:       2-tray MNNVL NVSwitch hardware multicast 1-shot sentinel AllReduce
-               (``MCAST_1SHOT``, with ``UNICAST_1SHOT`` fallback)
+               (``MCAST_1SHOT``, with explicit ``UNICAST_1SHOT`` when multicast is unavailable)
 fused with single-pass SM103 4-stream mHC boundary and:
   - Plain BF16 partial (``run_ar_mhc``)
   - FlashInfer top_k=8 deferred MoE finalize + shared-add (``run_deferred_moe_ar_mhc``)
   - MegaMoE (``Nvfp4MoeSmallM_Flash``) FP32 atomic buffer read + in-place zero +
     shared-add (``run_deferred_fp32_ar_mhc``)
-
-Environment flags:
-  SGLANG_OPT_ONESHOT_AR_MHC=1           Enable fused 1-shot AR + mHC on TP2/TP4/TP8 for M <= 32
-  SGLANG_OPT_DEFER_MOE_FINALIZE=1       Fold MoE finalize + shared add into fused AR + mHC
-  SGLANG_OPT_ONESHOT_AR_MHC_PDL=1       Use SM103 PDL (default 1)
-  SGLANG_OPT_ONESHOT_AR_MHC_TP8_MODE=0  0=MCAST_1SHOT (default), 1=UNICAST_1SHOT
-  SGLANG_OPT_ONESHOT_AR_MHC_CACHE_DIR   Override compiled extension cache directory
 """
 
 from __future__ import annotations
@@ -31,7 +24,6 @@ import torch.distributed as dist
 from torch.utils.cpp_extension import load as _load_cpp_ext
 
 from sgl_nvidia_mega.common.jit import cache_dir
-from sgl_nvidia_mega.glm5_next import env_bool
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
@@ -59,18 +51,6 @@ ONESHOT_AR_MHC_POST_MULT = 2.0
 ONESHOT_AR_MHC_TP8_DEADLINE_NS = 10_000_000_000  # 10 s %globaltimer fail-stop
 
 
-def is_oneshot_ar_mhc_enabled() -> bool:
-    return env_bool("SGLANG_OPT_ONESHOT_AR_MHC", default=False)
-
-
-def is_defer_moe_finalize_enabled() -> bool:
-    return env_bool("SGLANG_OPT_DEFER_MOE_FINALIZE", default=False)
-
-
-def is_oneshot_ar_mhc_pdl_enabled() -> bool:
-    return env_bool("SGLANG_OPT_ONESHOT_AR_MHC_PDL", default=True)
-
-
 def _resolve_arch() -> str:
     if torch.cuda.is_available():
         major, minor = torch.cuda.get_device_capability()
@@ -89,12 +69,8 @@ def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None)
     os.environ.setdefault("MAX_JOBS", "8")
     os.environ.setdefault("CMAKE_BUILD_PARALLEL_LEVEL", "8")
 
-    build_dir = os.environ.get("SGLANG_OPT_ONESHOT_AR_MHC_CACHE_DIR")
-    if build_dir:
-        build_dir = str(Path(build_dir) / f"{name}_{arch}")
-    else:
-        base = os.environ.get("TORCH_EXTENSIONS_DIR") or str(cache_dir() / "ext_cache")
-        build_dir = str(Path(base) / f"{name}_{arch}")
+    base = os.environ.get("TORCH_EXTENSIONS_DIR") or str(cache_dir() / "ext_cache")
+    build_dir = str(Path(base) / f"{name}_{arch}")
     Path(build_dir).mkdir(parents=True, exist_ok=True)
 
     lock_path = Path(build_dir) / ".build.lock"
@@ -114,7 +90,7 @@ def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None)
                     "--diag-suppress=39,161,174,177,186,940",
                 ],
                 build_directory=build_dir,
-                verbose=env_bool("ONESHOT_AR_MHC_VERBOSE", default=False),
+                verbose=False,
             )
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
@@ -165,23 +141,17 @@ def _alloc_mnnvl_symmetric_buffer(
         if len(ptrs) == world_size:
             return "torch_symm_mem", ptrs, mc, (storage, handle)
         err_symm = f"len(ptrs)={len(ptrs)} != {world_size}"
-    except Exception as e:
+    except (ImportError, RuntimeError) as e:
         err_symm = repr(e)
 
-    try:
-        from flashinfer.comm.mnnvl import McastGPUBuffer, TorchDistBackend
+    from flashinfer.comm.mnnvl import McastGPUBuffer, TorchDistBackend
 
-        buf = McastGPUBuffer(
-            nbytes, world_size, rank, device, TorchDistBackend(group=tp_group.cpu_group)
-        )
-        ptrs = [int(buf.get_unicast_ptr(r)) for r in range(world_size)]
-        mc = int(buf.get_multicast_ptr() or 0)
-        return f"flashinfer_mcast (symm_mem note: {err_symm})", ptrs, mc, (buf,)
-    except Exception as e2:
-        raise RuntimeError(
-            f"oneshot_ar_mhc TP8 MNNVL alloc failed: _symmetric_memory=({err_symm}), "
-            f"McastGPUBuffer=({e2})"
-        )
+    buf = McastGPUBuffer(
+        nbytes, world_size, rank, device, TorchDistBackend(group=tp_group.cpu_group)
+    )
+    ptrs = [int(buf.get_unicast_ptr(r)) for r in range(world_size)]
+    mc = int(buf.get_multicast_ptr() or 0)
+    return f"flashinfer_mcast (symm_mem note: {err_symm})", ptrs, mc, (buf,)
 
 
 def _pick_splits_k_tp8(m: int) -> int:
@@ -203,7 +173,7 @@ class OneshotArMhcRuntime:
         self.max_m = int(max_m)
         self.ring_id = 0
         self.device = torch.device("cuda", torch.cuda.current_device())
-        self.use_pdl = is_oneshot_ar_mhc_pdl_enabled()
+        self.use_pdl = True
         self.is_tp8 = self.tp_size == 8
         self._symm_keepalive = None
         self.tp8_mode = 0
@@ -222,16 +192,16 @@ class OneshotArMhcRuntime:
             )
             self._symm_keepalive = keepalive
             self.tp8_backend = backend
-            req_mode = int(os.environ.get("SGLANG_OPT_ONESHOT_AR_MHC_TP8_MODE", "0"))
-            if req_mode not in (0, 1):
-                req_mode = 0
-            if req_mode == 0 and mcast_ptr == 0:
-                logger.warning(
-                    "oneshot_ar_mhc TP8: multicast_ptr==0 on %s, falling back to UNICAST_1SHOT",
-                    backend,
-                )
-                req_mode = 1
-            self.tp8_mode = req_mode
+            # Prefer MCAST_1SHOT when NVSwitch multicast is mapped; select UNICAST_1SHOT explicitly otherwise.
+            if mcast_ptr == 0:
+                if self.tp_rank == 0:
+                    logger.info(
+                        "oneshot_ar_mhc TP8: multicast_ptr==0 on %s, using UNICAST_1SHOT",
+                        backend,
+                    )
+                self.tp8_mode = 1
+            else:
+                self.tp8_mode = 0
             self.ext.init_mnnvl_ring(
                 self.ring_id,
                 self.tp_rank,
@@ -277,20 +247,18 @@ class OneshotArMhcRuntime:
             if self.is_tp8:
                 mode_name = "MCAST_1SHOT" if self.tp8_mode == 0 else "UNICAST_1SHOT"
                 logger.info(
-                    "oneshot_ar_mhc TP8 MNNVL initialized (backend=%s, mode=%s, max_m=%d, pdl=%s, defer_moe=%s)",
+                    "oneshot_ar_mhc TP8 MNNVL initialized (backend=%s, mode=%s, max_m=%d, pdl=%s)",
                     self.tp8_backend,
                     mode_name,
                     self.max_m,
                     self.use_pdl,
-                    is_defer_moe_finalize_enabled(),
                 )
             else:
                 logger.info(
-                    "oneshot_ar_mhc IPC initialized (tp=%d, max_m=%d, pdl=%s, defer_moe=%s)",
+                    "oneshot_ar_mhc IPC initialized (tp=%d, max_m=%d, pdl=%s)",
                     self.tp_size,
                     self.max_m,
                     self.use_pdl,
-                    is_defer_moe_finalize_enabled(),
                 )
 
     def supports_m(self, m: int) -> bool:
@@ -580,8 +548,6 @@ def init_oneshot_ar_mhc_runtime(
 ) -> Optional[OneshotArMhcRuntime]:
     """Collectively initialize the singleton fused 1-shot AR + mHC runtime before CUDA-graph capture."""
     global _RUNTIME
-    if not is_oneshot_ar_mhc_enabled():
-        return None
     if _RUNTIME is not None:
         return _RUNTIME
     if tp_group is None or int(tp_group.world_size) not in (2, 4, 8):
@@ -604,8 +570,6 @@ def prepare_oneshot_ar_mhc_runtime() -> Optional[OneshotArMhcRuntime]:
     global _RUNTIME
     if _RUNTIME is not None:
         return _RUNTIME
-    if not is_oneshot_ar_mhc_enabled():
-        return None
     if not torch.cuda.is_available():
         return None
     major, _ = torch.cuda.get_device_capability()

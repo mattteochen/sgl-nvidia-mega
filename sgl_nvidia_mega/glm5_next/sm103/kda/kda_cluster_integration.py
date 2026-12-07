@@ -2,14 +2,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """SGLang integration module for SM103 cluster-split KDA verify.
 
-Gated by environment variables:
-  SGLANG_OPT_KDA_CLUSTER_VERIFY=1         Enable SM103 cluster-split KDA verify
-                                          (fused f_b_proj + ReplaySSM + gated o_norm).
-  SGLANG_OPT_KDA_CLUSTER_FAST_MATH=0|1    Use rcp_approx fast sigmoid (default 0: IEEE).
-  SGLANG_OPT_KDA_CLUSTER_SEPARATE_RING=0|1 Index ReplaySSM rings by scratch_rows.
-  SGLANG_OPT_KDA_VERIFY_FUSED_ONORM=1     Enable fused o_norm handoff on verify for ALL
-                                          H_local in {8, 16, 32, 64} (including fall-through).
-
 Design:
   - When cluster-split KDA is active and select_verify_schedule(H, B_req, Q) returns C in {2, 4, 8}:
       1. Glm5NextLinearAttention skips f_b_proj and runs ONLY g_b_proj(g_a) -> onorm_g.
@@ -29,8 +21,6 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from sgl_nvidia_mega.glm5_next import env_bool
-
 from .verify import PreparedGlmKdaVerify, select_verify_schedule
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
@@ -39,21 +29,6 @@ SGLANG_READS = {
 }
 
 logger = logging.getLogger(__name__)
-
-
-def glm53_kda_cluster_verify_enabled() -> bool:
-    return env_bool("SGLANG_OPT_KDA_CLUSTER_VERIFY", default=False)
-
-
-def glm53_kda_cluster_fast_math() -> bool:
-    return env_bool("SGLANG_OPT_KDA_CLUSTER_FAST_MATH", default=False)
-
-
-def glm53_kda_verify_fused_onorm_enabled() -> bool:
-    return env_bool(
-        "SGLANG_OPT_KDA_VERIFY_FUSED_ONORM",
-        default=glm53_kda_cluster_verify_enabled(),
-    )
 
 
 def _is_sm103(device: torch.device) -> bool:
@@ -83,8 +58,8 @@ class KdaClusterVerifyRouter:
         eps: float = 1e-5,
         conv_dim_first: bool = False,
         gate_mode: int = 0,
-        fast_math: Optional[bool] = None,
-        separate_ring_index: Optional[bool] = None,
+        fast_math: bool = False,
+        separate_ring_index: bool = False,
     ):
         self.heads = int(a_log.numel())
         self.head_dim = 128
@@ -102,14 +77,8 @@ class KdaClusterVerifyRouter:
         self.a_log_1d = a_log.detach().reshape(-1).contiguous()
         self.dt_bias_1d = dt_bias.detach().reshape(-1).contiguous()
 
-        self.fast_math = (
-            glm53_kda_cluster_fast_math() if fast_math is None else bool(fast_math)
-        )
-        self.separate_ring_index = (
-            env_bool("SGLANG_OPT_KDA_CLUSTER_SEPARATE_RING", default=False)
-            if separate_ring_index is None
-            else bool(separate_ring_index)
-        )
+        self.fast_math = bool(fast_math)
+        self.separate_ring_index = bool(separate_ring_index)
         self.executor = PreparedGlmKdaVerify(
             conv_weight=conv_weight,
             f_b_weight=self.f_b_weight,
@@ -269,20 +238,18 @@ class KdaClusterVerifyRouter:
 
 
 def attach_to_glm5_next_layer(linear_attn_module) -> Optional[KdaClusterVerifyRouter]:
-    """Attach a KdaClusterVerifyRouter and fix verify o_norm metadata on a Glm5NextLinearAttention.
+    """Attach a KdaClusterVerifyRouter and verify o_norm metadata on a Glm5NextLinearAttention.
 
     Safe to call right after model weight loading (does not mutate sglang/ source files):
       1. Populates ``layer._k3_fused_decode_args`` (specifically index 5=onorm_weight fp32,
          index 6=onorm_eps) for ALL local_num_heads in {8, 16, 32, 64} so even the C=1
          fall-through to ``kda_decode_mtp`` runs with ``APPLY_ONORM=True``.
-      2. Builds and stashes ``linear_attn_module._kda_cluster_router`` when
-         ``SGLANG_OPT_KDA_CLUSTER_VERIFY=1`` and running on SM103.
+      2. Builds and stashes ``linear_attn_module._kda_cluster_router`` on SM103.
     """
     layer = linear_attn_module.attn
     norm_w = linear_attn_module.o_norm.weight.data.float().contiguous()
     norm_eps = float(linear_attn_module.o_norm.eps)
 
-    # Always ensure verify fused o_norm metadata is available for H in {8, 16, 32, 64}.
     if getattr(layer, "_k3_fused_decode_args", None) is None:
         seg = linear_attn_module.local_num_heads * linear_attn_module.head_dim
         wt = layer.conv_weights.t()
@@ -301,8 +268,6 @@ def attach_to_glm5_next_layer(linear_attn_module) -> Optional[KdaClusterVerifyRo
             norm_eps,
         )
 
-    if not glm53_kda_cluster_verify_enabled():
-        return None
     if not _is_sm103(layer.dt_bias.device):
         return None
 

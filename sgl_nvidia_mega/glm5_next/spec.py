@@ -47,7 +47,6 @@ from sgl_nvidia_mega.glm5_next.runtime import (
 from sgl_nvidia_mega.glm5_next.runtime import (
     slot_reasons,
 )
-from sgl_nvidia_mega.glm5_next.sm103.moe.constants import MAX_ROWS
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
@@ -230,7 +229,9 @@ SPEC = MegakernelSpec(
         }
     ),
     numerics=NUMERICS,
-    max_rows=MAX_ROWS,
+    # Target slots run live through prepared layer runtimes and HookRegistry hooks
+    # inside SGLang's forward rather than replacing model.forward.
+    max_rows=0,
     build=_build,
     api_version=API_VERSION,
     model_disable_reasons=_model_disable_reasons,

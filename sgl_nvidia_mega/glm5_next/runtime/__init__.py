@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any, Callable, Optional
+
+import torch
 
 try:
     from sglang.kernels.plugin_kernels.nvidia.spec import Step
@@ -13,12 +16,25 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.megakernels.spec import Step
 
 from sgl_nvidia_mega.glm5_next import SWIGLU_LIMIT
-from sgl_nvidia_mega.glm5_next.sm103.moe.constants import MAX_ROWS
+from sgl_nvidia_mega.glm5_next.runtime import hooks
+from sgl_nvidia_mega.glm5_next.sm103.kda.kda_cluster_integration import (
+    attach_to_glm5_next_layer,
+)
+from sgl_nvidia_mega.glm5_next.sm103.mhc.api import (
+    ONESHOT_AR_MHC_MAX_M,
+    prepare_oneshot_ar_mhc_runtime,
+)
+from sgl_nvidia_mega.glm5_next.sm103.moe.constants import MOE_FLASH_MAX_M
+from sgl_nvidia_mega.glm5_next.sm103.moe.mega_moe_flash_runtime import (
+    prepare_nvfp4_moe_layer,
+)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
     "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": ("Step",),
 }
+
+logger = logging.getLogger(__name__)
 
 SLOTS_ENV = "SGLANG_NVIDIA_MEGAKERNEL_SLOTS"
 ALL_SLOTS: frozenset[str] = frozenset(
@@ -54,8 +70,16 @@ def eager_steps_allowed() -> bool:
 
 
 def model_disable_reasons(model: Any) -> list[str]:
-    """Verify loaded GLM-5.3-Flash target model invariants (exact swiglu_limit=10.0)."""
+    """Verify loaded GLM-5.3-Flash target model invariants (pure-BF16 LM head, swiglu_limit=10.0)."""
     reasons: list[str] = []
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is not None:
+        lm_w = getattr(lm_head, "weight", None)
+        if isinstance(lm_w, torch.Tensor) and lm_w.dtype != torch.bfloat16:
+            reasons.append(
+                f"lm_head.weight dtype {lm_w.dtype} != torch.bfloat16 "
+                "(pure-BF16 LM head required)"
+            )
     inner = getattr(model, "model", model)
     layers = getattr(inner, "layers", None)
     if layers is None:
@@ -67,11 +91,12 @@ def model_disable_reasons(model: Any) -> list[str]:
             continue
         rc = getattr(experts, "moe_runner_config", None)
         if rc is None:
+            reasons.append(f"layer {idx} MoE missing moe_runner_config")
             continue
         raw_lim = getattr(rc, "gemm1_clamp_limit", None)
         if raw_lim is None:
             raw_lim = getattr(rc, "swiglu_limit", None)
-        if raw_lim is not None and abs(float(raw_lim) - SWIGLU_LIMIT) > 1e-6:
+        if raw_lim is None or abs(float(raw_lim) - SWIGLU_LIMIT) > 1e-6:
             reasons.append(
                 f"layer {idx} MoE swiglu_limit {raw_lim!r} != required {SWIGLU_LIMIT!r}"
             )
@@ -81,25 +106,33 @@ def model_disable_reasons(model: Any) -> list[str]:
 class BuiltGlm5Next:
     """Built GLM-5.3-Flash SM103 megakernel handle registered with SGLang."""
 
+    draft_sampler: Optional[Callable] = None
+    draft_loop: Optional[Callable] = None
+    draft_extend: Optional[Callable] = None
+    begin_draft_round: Optional[Callable] = None
+    graph_variants = None
     speculative_runtime_hooks = None
 
     def __init__(
         self,
         *,
-        widths: tuple[int, ...],
         slots: frozenset[str],
+        prepared_layers: Optional[dict[str, int]] = None,
     ) -> None:
-        self.widths = tuple(sorted(w for w in widths if 1 <= w <= MAX_ROWS))
+        self.widths: tuple[int, ...] = ()
         self.slots = frozenset(slots)
-        self.draft_sampler: Optional[Callable] = None
+        self.prepared_layers: dict[str, int] = dict(prepared_layers or {})
 
     def summary(self) -> str:
-        if not self.widths or not self.slots:
+        if not self.slots:
             return "GLM-5.3-Flash SM103: SGLang forward (no slot active)"
-        return (
-            f"GLM-5.3-Flash SM103: slots={sorted(self.slots)}, "
-            f"widths={list(self.widths)}"
-        )
+        parts = [f"slots={sorted(self.slots)}"]
+        if self.prepared_layers:
+            parts.append(
+                "prepared="
+                + ",".join(f"{k}:{v}" for k, v in sorted(self.prepared_layers.items()))
+            )
+        return f"GLM-5.3-Flash SM103: {', '.join(parts)}"
 
     def plan(
         self,
@@ -108,15 +141,7 @@ class BuiltGlm5Next:
         input_embeds: Any = None,
         pp_proxy_tensors: Any = None,
     ) -> Optional[Step]:
-        if pp_proxy_tensors is not None or not self.widths or not self.slots:
-            return None
-        fm = getattr(forward_batch, "forward_mode", None)
-        if fm is None or not (
-            hasattr(fm, "is_target_verify") and fm.is_target_verify()
-        ):
-            return None
-        rows = int(input_ids.shape[0])
-        return Step(mode="target_verify", rows=rows) if rows in self.widths else None
+        return None
 
     def forward(
         self,
@@ -125,13 +150,95 @@ class BuiltGlm5Next:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        # Kernel modules engage through their prepared layer/boundary runtimes;
-        # step execution delegates through SGLang's forward with prepared SM103 kernels.
+        # Target slots execute live through the prepared SM103 layer runtimes and
+        # HookRegistry around-hooks installed in build().
         return original(*args, **kwargs)
 
 
+def _is_rank0() -> bool:
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_rank() == 0
+    return True
+
+
+def _prepare_target_model(model: Any, slots: frozenset[str]) -> dict[str, int]:
+    """Prepare every active target slot on ``model`` and install its live hooks."""
+    inner = getattr(model, "model", model)
+    layers = getattr(inner, "layers", None)
+    if layers is None:
+        return {}
+
+    prepared: dict[str, int] = {}
+    live_slots: set[str] = set()
+
+    if "moe_flash" in slots:
+        moe_count = 0
+        for layer in layers:
+            mlp = getattr(layer, "mlp", None)
+            experts = getattr(mlp, "experts", None)
+            if experts is None:
+                continue
+            prepare_nvfp4_moe_layer(experts, getattr(experts, "quant_method", None))
+            mlp._glm5_next_moe_flash = True
+            moe_count += 1
+        if moe_count > 0:
+            prepared["moe_flash"] = moe_count
+            live_slots.add("moe_flash")
+
+    if "oneshot_ar_mhc" in slots:
+        rt = prepare_oneshot_ar_mhc_runtime()
+        if rt is not None:
+            mhc_count = 0
+            for layer in layers:
+                if not hasattr(layer, "hc_attn_fn") or not hasattr(layer, "hc_ffn_fn"):
+                    continue
+                mhc_state = hooks.extract_mhc_state(layer)
+                if mhc_state is None:
+                    continue
+                layer._glm5_next_mhc_state = mhc_state
+                layer._glm5_next_oneshot_mhc = True
+                mhc_count += 1
+            if mhc_count > 0:
+                prepared["oneshot_ar_mhc"] = mhc_count
+                live_slots.add("oneshot_ar_mhc")
+
+    if "kda_cluster" in slots:
+        kda_count = 0
+        for layer in layers:
+            self_attn = getattr(layer, "self_attn", None)
+            if self_attn is None or not getattr(layer, "is_linear_attn", False):
+                continue
+            router = attach_to_glm5_next_layer(self_attn)
+            if router is not None:
+                kda_count += 1
+        if kda_count > 0:
+            prepared["kda_cluster"] = kda_count
+            live_slots.add("kda_cluster")
+
+    if "gemm_tgv" in slots:
+        prepared["gemm_tgv"] = 1
+        live_slots.add("gemm_tgv")
+
+    if live_slots:
+        hooks.install_target_hooks(frozenset(live_slots))
+        if _is_rank0():
+            logger.info(
+                "NVIDIA megakernel: GLM-5.3-Flash target active: slots=%s "
+                "(moe_flash=%d layers M<=%d, oneshot_ar_mhc=%d layers M<=%d, "
+                "kda_cluster=%d layers, gemm_tgv=%s)",
+                sorted(live_slots),
+                prepared.get("moe_flash", 0),
+                MOE_FLASH_MAX_M,
+                prepared.get("oneshot_ar_mhc", 0),
+                ONESHOT_AR_MHC_MAX_M,
+                prepared.get("kda_cluster", 0),
+                "on" if "gemm_tgv" in live_slots else "off",
+            )
+    return prepared
+
+
 def build(model: Any, ctx: Any) -> BuiltGlm5Next:
-    """Prepare the GLM-5.3-Flash SM103 megakernel state for ``ctx.widths``."""
+    """Prepare the GLM-5.3-Flash SM103 megakernel state and install live hooks."""
     slots = active_slots()
-    widths = tuple(getattr(ctx, "widths", ()))
-    return BuiltGlm5Next(widths=widths, slots=slots)
+    prepared = _prepare_target_model(model, slots) if slots else {}
+    return BuiltGlm5Next(slots=slots, prepared_layers=prepared)

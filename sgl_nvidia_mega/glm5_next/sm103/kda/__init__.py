@@ -5,9 +5,6 @@
 from .kda_cluster_integration import (
     KdaClusterVerifyRouter,
     attach_to_glm5_next_layer,
-    glm53_kda_cluster_fast_math,
-    glm53_kda_cluster_verify_enabled,
-    glm53_kda_verify_fused_onorm_enabled,
 )
 from .verify import (
     SUPPORTED_GLM53_HEADS,
@@ -35,9 +32,6 @@ __all__ = [
     "SUPPORTED_GLM53_HEADS",
     "attach_to_glm5_next_layer",
     "decode_conv_weight",
-    "glm53_kda_cluster_fast_math",
-    "glm53_kda_cluster_verify_enabled",
-    "glm53_kda_verify_fused_onorm_enabled",
     "select_decode_schedule",
     "select_verify_schedule",
 ]

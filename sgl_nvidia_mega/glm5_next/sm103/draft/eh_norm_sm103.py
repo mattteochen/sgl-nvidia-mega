@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Python wrapper for SM103 dual-half parallel Fused EH RMSNorm (H=4096 BF16).
-
-Environment controls:
-  - SGLANG_OPT_EH_NORM_SM103=1            : enable SM103 replacement (default 0)
-  - SGLANG_OPT_EH_NORM_SM103_HALF_WARPS=4 : warps per half-CTA (2, 4, or 8; default 4)
-  - SGLANG_OPT_EH_NORM_CACHE_DIR=<dir>    : override torch extension build directory
-"""
+"""Python wrapper for SM103 dual-half parallel Fused EH RMSNorm (H=4096 BF16)."""
 
 from __future__ import annotations
 
@@ -19,14 +13,10 @@ import torch
 from torch.utils.cpp_extension import load as _load_cpp_ext
 
 from sgl_nvidia_mega.common.jit import cache_dir
-from sgl_nvidia_mega.glm5_next import env_bool
 
 _THIS_DIR = Path(__file__).resolve().parent
 _EXT = None
-
-
-def is_eh_norm_sm103_enabled() -> bool:
-    return env_bool("SGLANG_OPT_EH_NORM_SM103", default=False)
+_DEFAULT_HALF_WARPS = 4
 
 
 def _load_extension(arch_override: Optional[str] = None):
@@ -54,10 +44,8 @@ def _load_extension(arch_override: Optional[str] = None):
     os.environ.setdefault("MAX_JOBS", "8")
     os.environ.setdefault("CMAKE_BUILD_PARALLEL_LEVEL", "8")
 
-    build_dir = os.environ.get("SGLANG_OPT_EH_NORM_CACHE_DIR")
-    if not build_dir:
-        base = os.environ.get("TORCH_EXTENSIONS_DIR") or str(cache_dir() / "ext_cache")
-        build_dir = str(Path(base) / f"eh_norm_sm103_{arch}")
+    base = os.environ.get("TORCH_EXTENSIONS_DIR") or str(cache_dir() / "ext_cache")
+    build_dir = str(Path(base) / f"eh_norm_sm103_{arch}")
     Path(build_dir).mkdir(parents=True, exist_ok=True)
 
     lock_path = Path(build_dir) / ".build.lock"
@@ -75,7 +63,7 @@ def _load_extension(arch_override: Optional[str] = None):
                     "--diag-suppress=39,161,174,177,186,940",
                 ],
                 build_directory=build_dir,
-                verbose=os.environ.get("EH_NORM_VERBOSE", "0") == "1",
+                verbose=False,
             )
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
@@ -131,11 +119,7 @@ def fused_eh_norm_sm103(
     if inputs_embeds.shape[0] == 0:
         return output
     ext = _load_extension()
-    hw = (
-        int(os.environ.get("SGLANG_OPT_EH_NORM_SM103_HALF_WARPS", "4"))
-        if half_warps is None
-        else int(half_warps)
-    )
+    hw = _DEFAULT_HALF_WARPS if half_warps is None else int(half_warps)
     ext.eh_norm_sm103_run(
         inputs_embeds,
         previous_hidden,

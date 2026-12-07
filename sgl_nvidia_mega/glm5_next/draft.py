@@ -11,7 +11,10 @@ BF16 TGV ``lm_head`` dispatch).
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable, Optional
+
+import torch
 
 try:
     from sglang.kernels.plugin_kernels.nvidia.spec import (
@@ -34,7 +37,11 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_nvidia_mega.glm5_next import DRAFT_ARCHITECTURE, MODEL_TYPE
 from sgl_nvidia_mega.glm5_next import spec as target
-from sgl_nvidia_mega.glm5_next.runtime import active_slots
+from sgl_nvidia_mega.glm5_next.runtime import active_slots, hooks
+from sgl_nvidia_mega.glm5_next.sm103.draft.eh_norm_sm103 import prepare_eh_norm_sm103
+from sgl_nvidia_mega.glm5_next.sm103.draft.helpers import install_row_parallel_eh_proj
+
+logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
@@ -95,17 +102,14 @@ class BuiltGlm5NextDraft:
     graph_variants = None
     speculative_runtime_hooks = None
 
-    def __init__(self, *, widths: tuple[int, ...] = (), active: bool = False) -> None:
-        self.widths = tuple(sorted(widths)) if active else ()
+    def __init__(self, *, active: bool = False) -> None:
+        self.widths: tuple[int, ...] = ()
         self.active = bool(active)
 
     def summary(self) -> str:
         if not self.active:
             return "GLM-5.3-Flash NextN draft: SGLang forward (slot draft off)"
-        return (
-            "GLM-5.3-Flash NextN draft: pure-BF16 SM103 helpers "
-            f"(widths={list(self.widths)})"
-        )
+        return "GLM-5.3-Flash NextN draft: pure-BF16 SM103 helpers"
 
     def plan(
         self,
@@ -142,9 +146,7 @@ def _draft_quant_env_reasons() -> list[str]:
 
 
 def _bf16_weight_reasons(model: Any) -> list[str]:
-    """Verify loaded NextN draft weights (eh_proj, lm_head, MLP/MoE) are pure BF16."""
-    import torch
-
+    """Verify loaded NextN draft weights (eh_proj, MLP/MoE) are pure BF16."""
     reasons: list[str] = []
     inner = getattr(model, "model", model)
 
@@ -159,9 +161,10 @@ def _bf16_weight_reasons(model: Any) -> list[str]:
     if eh_proj is not None:
         _check_tensor("eh_proj.weight", getattr(eh_proj, "weight", None))
 
-    lm_head = getattr(model, "lm_head", None)
-    if lm_head is not None:
-        _check_tensor("lm_head.weight", getattr(lm_head, "weight", None))
+    # Note: DeepseekV3ForCausalLMNextN.__init__ allocates an unshared placeholder
+    # lm_head with the global quant_config that is never loaded and is replaced by
+    # target.lm_head in eagle_worker_v2.init_lm_head() after ModelRunner.initialize().
+    # Pure-BF16 lm_head enforcement runs on target.lm_head in runtime.model_disable_reasons().
 
     layers = getattr(inner, "layers", None)
     if layers is None:
@@ -206,10 +209,38 @@ def _model_disable_reasons(model, hf_config) -> list[str]:
     return _draft_quant_env_reasons() + _bf16_weight_reasons(model)
 
 
+def _is_rank0() -> bool:
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_rank() == 0
+    return True
+
+
 def _build(model, hf_config, ctx) -> BuiltGlm5NextDraft:
     draft_on = "draft" in active_slots()
-    widths = tuple(getattr(ctx, "widths", ()))
-    return BuiltGlm5NextDraft(widths=widths, active=draft_on)
+    if draft_on:
+        inner = getattr(model, "model", None)
+        if inner is not None and (
+            getattr(inner, "eh_proj", None) is not None
+            or getattr(inner, "decoder", None) is not None
+        ):
+            if torch.cuda.is_available():
+                prepare_eh_norm_sm103()
+            row_parallel = install_row_parallel_eh_proj(model)
+            decoder = getattr(inner, "decoder", None)
+            attn_boundary = getattr(decoder, "attn_boundary", None)
+            row_select = attn_boundary is not None
+            if row_select:
+                attn_boundary._glm5_next_draft_rowselect = True
+            hooks.install_draft_hooks()
+            if _is_rank0():
+                logger.info(
+                    "NVIDIA megakernel: GLM-5.3-Flash draft active: "
+                    "eh_norm_sm103=%s, row_parallel_eh_proj=%s, draft_extend_row_select=%s",
+                    "on" if torch.cuda.is_available() else "cpu-skip",
+                    "on" if row_parallel else "off",
+                    "on" if row_select else "off",
+                )
+    return BuiltGlm5NextDraft(active=draft_on)
 
 
 SPEC = MegakernelSpec(

@@ -33,29 +33,24 @@ from sgl_nvidia_mega.glm5_next import (
     spec,
 )
 from sgl_nvidia_mega.glm5_next.ll import gemm_plan
+from sgl_nvidia_mega.glm5_next.runtime import hooks as runtime_hooks
 from sgl_nvidia_mega.glm5_next.sm103.kda import verify as kda_verify
 from sgl_nvidia_mega.glm5_next.sm103.mhc import api as mhc_api
 from sgl_nvidia_mega.glm5_next.sm103.moe import constants as moe_constants
+from sgl_nvidia_mega.glm5_next.sm103.moe import mega_moe_flash_runtime as moe_runtime
 
 _ISOLATED_ENVS = (
     plugin.PARITY_SORT_ENV,
     runtime.SLOTS_ENV,
     *runtime.EAGER_TEST_SWITCHES,
     "SGLANG_MB16_A2A_FP8_COMBINE",
-    "SGLANG_OPT_ONESHOT_AR_MHC",
-    "SGLANG_OPT_DEFER_MOE_FINALIZE",
-    "SGLANG_OPT_FLASH_TGV_DISPATCH",
-    "SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT",
-    "SGLANG_OPT_ROW_PARALLEL_EH_PROJ",
-    "SGLANG_OPT_KDA_CLUSTER_VERIFY",
-    "SGLANG_OPT_EH_NORM_SM103",
-    "SGLANG_OPT_MEGA_NVFP4_MOE_FLASH",
 )
 
 
 @pytest.fixture(autouse=True)
 def registered(monkeypatch):
     monkeypatch.setattr(registry, "_REGISTRY", {})
+    runtime_hooks.reset_runtime_state()
     # setenv before delenv guarantees monkeypatch records and restores any unset
     # variable even if code under test mutates os.environ directly.
     for env_name in _ISOLATED_ENVS:
@@ -226,9 +221,47 @@ def test_target_model_disable_reasons_checks_swiglu_limit():
             )
         )
     )
+    missing_rc_layer = SimpleNamespace(
+        mlp=SimpleNamespace(experts=SimpleNamespace(moe_runner_config=None))
+    )
+    missing_limit_layer = SimpleNamespace(
+        mlp=SimpleNamespace(
+            experts=SimpleNamespace(
+                moe_runner_config=SimpleNamespace(
+                    gemm1_clamp_limit=None, swiglu_limit=None
+                )
+            )
+        )
+    )
     assert runtime.model_disable_reasons(SimpleNamespace(layers=[good_layer])) == []
     reasons = runtime.model_disable_reasons(SimpleNamespace(layers=[bad_layer]))
     assert len(reasons) == 1 and "swiglu_limit" in reasons[0]
+
+    rc_reasons = runtime.model_disable_reasons(
+        SimpleNamespace(layers=[missing_rc_layer])
+    )
+    assert len(rc_reasons) == 1 and "moe_runner_config" in rc_reasons[0]
+
+    lim_reasons = runtime.model_disable_reasons(
+        SimpleNamespace(layers=[missing_limit_layer])
+    )
+    assert len(lim_reasons) == 1 and "swiglu_limit" in lim_reasons[0]
+
+
+@pytest.mark.parametrize(
+    "rc",
+    [
+        None,
+        SimpleNamespace(is_gated=True, activation="silu", gemm1_clamp_limit=None),
+        SimpleNamespace(is_gated=True, activation="silu", swiglu_limit=None),
+        SimpleNamespace(is_gated=True, activation="silu", gemm1_clamp_limit=0.0),
+        SimpleNamespace(is_gated=True, activation="silu", gemm1_clamp_limit=7.0),
+    ],
+)
+def test_prepare_nvfp4_moe_layer_refuses_missing_or_wrong_swiglu_limit(rc):
+    layer = SimpleNamespace(moe_runner_config=rc)
+    with pytest.raises(ValueError):
+        moe_runtime.prepare_nvfp4_moe_layer(layer, SimpleNamespace())
 
 
 def test_draft_model_disable_reasons_enforces_pure_bf16():
@@ -281,43 +314,57 @@ def test_draft_model_disable_reasons_enforces_pure_bf16():
     )
     reasons = draft.SPEC.model_disable_reasons(bad_model, hf_config)
     assert any("eh_proj.weight" in r for r in reasons)
-    assert any("lm_head.weight" in r for r in reasons)
     assert any("gate_up_proj.weight" in r for r in reasons)
     assert any("down_proj.weight" in r for r in reasons)
     assert any("w13_weight_scale" in r for r in reasons)
     assert any("w2_weight_scale" in r for r in reasons)
 
+    bad_target_lm = SimpleNamespace(
+        model=SimpleNamespace(layers=[]),
+        lm_head=SimpleNamespace(weight=bad_w),
+    )
+    target_reasons = spec.SPEC.model_disable_reasons(bad_target_lm, hf_config)
+    assert any("lm_head.weight" in r for r in target_reasons)
+
 
 def test_built_handles_expose_contract_surface():
     ctx = SimpleNamespace(widths=(5, 10, 20, 64))
     built = runtime.build(SimpleNamespace(), ctx)
-    assert built.speculative_runtime_hooks is None
-    assert built.widths == (5, 10, 20)
+    for attr in (
+        "draft_sampler",
+        "draft_loop",
+        "draft_extend",
+        "begin_draft_round",
+        "graph_variants",
+        "speculative_runtime_hooks",
+    ):
+        assert hasattr(built, attr) and getattr(built, attr) is None
+    assert spec.SPEC.max_rows == 0
+    assert built.widths == ()
     assert "slots=" in built.summary()
 
     verify_fb = SimpleNamespace(
         forward_mode=SimpleNamespace(is_target_verify=lambda: True)
     )
-    decode_fb = SimpleNamespace(
-        forward_mode=SimpleNamespace(is_target_verify=lambda: False)
-    )
     ids_5 = torch.zeros((5,), dtype=torch.int64)
-    ids_7 = torch.zeros((7,), dtype=torch.int64)
-
-    step = built.plan(ids_5, verify_fb)
-    assert step is not None and step.mode == "target_verify" and step.rows == 5
-    # Handback cases: PP proxy tensors, non-verify mode, or uncovered row width
-    assert built.plan(ids_5, verify_fb, pp_proxy_tensors=object()) is None
-    assert built.plan(ids_5, decode_fb) is None
-    assert built.plan(ids_7, verify_fb) is None
-    assert built.forward(step, lambda x: x + 1, 41) == 42
+    assert built.plan(ids_5, verify_fb) is None
+    assert built.forward(None, lambda x: x + 1, 41) == 42
 
     built_draft = draft.SPEC.build(SimpleNamespace(), SimpleNamespace(), ctx)
-    assert built_draft.speculative_runtime_hooks is None
+    for attr in (
+        "draft_sampler",
+        "draft_loop",
+        "draft_extend",
+        "begin_draft_round",
+        "graph_variants",
+        "speculative_runtime_hooks",
+    ):
+        assert hasattr(built_draft, attr) and getattr(built_draft, attr) is None
+    assert built_draft.widths == ()
     assert built_draft.active is True
     assert "pure-BF16" in built_draft.summary()
     assert built_draft.plan(ids_5, verify_fb) is None
-    assert built_draft.forward(step, lambda x: x * 2, 21) == 42
+    assert built_draft.forward(None, lambda x: x * 2, 21) == 42
 
 
 def test_gemm_plan_selects_tgv_for_h4096_projections():
@@ -363,11 +410,236 @@ def test_moe_and_mhc_constants_match_glm5_next():
     assert moe_constants.HIDDEN == 4096
     assert moe_constants.TOP_K == 8
     assert moe_constants.SWIGLU_LIMIT == 10.0
+    assert moe_constants.MOE_FLASH_MAX_M == 16
+    assert moe_runtime.mega_nvfp4_moe_max_m() == 16
+    assert moe_constants.MAX_ROWS == 32
     assert moe_constants.SUPPORTED_INTER == (256, 512, 1024)
     assert mhc_api.ONESHOT_AR_MHC_HIDDEN == 4096
     assert mhc_api.ONESHOT_AR_MHC_HC_MULT == 4
     assert mhc_api.ONESHOT_AR_MHC_MAX_M == 32
-    assert mhc_api.is_oneshot_ar_mhc_enabled() is False
+
+
+def test_build_prepares_all_active_target_and_draft_slots():
+    mhc_state = SimpleNamespace(h_res=None, h_post=None)
+    edge = SimpleNamespace(
+        incoming=SimpleNamespace(
+            need=SimpleNamespace(read=SimpleNamespace(state=mhc_state))
+        )
+    )
+    attn_boundary = SimpleNamespace(plan=SimpleNamespace(edges={"ordinary": edge}))
+    moe_experts = SimpleNamespace(quant_method=SimpleNamespace())
+    kda_attn = SimpleNamespace(attn=SimpleNamespace())
+    layer = SimpleNamespace(
+        mlp=SimpleNamespace(experts=moe_experts),
+        self_attn=kda_attn,
+        is_linear_attn=True,
+        hc_attn_fn=object(),
+        hc_ffn_fn=object(),
+        attn_boundary=attn_boundary,
+    )
+    target_model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
+    ctx = SimpleNamespace(widths=(5, 10, 15))
+
+    with (
+        patch.object(runtime, "prepare_nvfp4_moe_layer", return_value=True) as prep_moe,
+        patch.object(
+            runtime, "prepare_oneshot_ar_mhc_runtime", return_value=object()
+        ) as prep_mhc,
+        patch.object(
+            runtime, "attach_to_glm5_next_layer", return_value=object()
+        ) as prep_kda,
+        patch.object(runtime_hooks, "install_target_hooks") as install_target,
+    ):
+        built = runtime.build(target_model, ctx)
+        prep_moe.assert_called_once_with(moe_experts, moe_experts.quant_method)
+        prep_mhc.assert_called_once_with()
+        prep_kda.assert_called_once_with(kda_attn)
+        install_target.assert_called_once_with(
+            frozenset({"moe_flash", "oneshot_ar_mhc", "kda_cluster", "gemm_tgv"})
+        )
+        assert getattr(layer.mlp, "_glm5_next_moe_flash", False) is True
+        assert getattr(layer, "_glm5_next_oneshot_mhc", False) is True
+        assert getattr(layer, "_glm5_next_mhc_state", None) is mhc_state
+        assert built.prepared_layers == {
+            "gemm_tgv": 1,
+            "kda_cluster": 1,
+            "moe_flash": 1,
+            "oneshot_ar_mhc": 1,
+        }
+
+    draft_attn_boundary = SimpleNamespace()
+    draft_model = SimpleNamespace(
+        model=SimpleNamespace(
+            eh_proj=SimpleNamespace(weight=torch.empty((4, 8), dtype=torch.bfloat16)),
+            decoder=SimpleNamespace(attn_boundary=draft_attn_boundary),
+        )
+    )
+    with (
+        patch.object(
+            draft, "install_row_parallel_eh_proj", return_value=True
+        ) as prep_eh,
+        patch.object(runtime_hooks, "install_draft_hooks") as install_draft,
+    ):
+        built_draft = draft.SPEC.build(draft_model, SimpleNamespace(), ctx)
+        prep_eh.assert_called_once_with(draft_model)
+        install_draft.assert_called_once_with()
+        assert getattr(draft_attn_boundary, "_glm5_next_draft_rowselect", False) is True
+        assert built_draft.active is True
+
+
+def test_gemm_tgv_hook_inert_when_inactive_and_active_when_enabled():
+    orig_called = []
+
+    def fake_orig(m, n, k):
+        orig_called.append((m, n, k))
+        return False
+
+    # Inactive: must pass straight through to original.
+    assert (
+        runtime_hooks._around_use_cutedsl_bf16_gemm(fake_orig, 5, 4096, 2048) is False
+    )
+    assert orig_called == [(5, 4096, 2048)]
+
+    # Active: calibrated plan overrides without calling original.
+    runtime_hooks._ACTIVE_SLOTS.add("gemm_tgv")
+    assert runtime_hooks._around_use_cutedsl_bf16_gemm(fake_orig, 5, 4096, 2048) is True
+    assert len(orig_called) == 1
+    assert runtime_hooks.slot_invocation_counts().get("gemm_tgv", 0) == 1
+
+
+def test_launch_mega_moe_fp32_passes_keyword_args_for_bypassed_and_standard():
+    import inspect
+    import sys
+
+    from sgl_nvidia_mega.glm5_next.sm103.moe.mega_moe_flash_runtime import (
+        MegaMoeFlashRuntime,
+    )
+
+    sig = inspect.signature(MegaMoeFlashRuntime.launch_moe_to_fp32)
+    calls = []
+
+    class _FakeRuntime:
+        def launch_moe_to_fp32(self, **kwargs):
+            sig.bind(self, **kwargs)
+            calls.append(kwargs)
+            return torch.zeros((2, 4), dtype=torch.float32)
+
+    class _FakeFmt:
+        BYPASSED = "bypassed"
+        STANDARD = "standard"
+
+    fake_topk_mod = SimpleNamespace(TopKOutputFormat=_FakeFmt)
+    bias = torch.zeros((4,), dtype=torch.bfloat16)
+    moe_unfused = SimpleNamespace(
+        experts=SimpleNamespace(),
+        topk=SimpleNamespace(
+            e_score_correction_bias=bias,
+            topk_config=SimpleNamespace(apply_routed_scaling_factor_on_output=False),
+        ),
+        routed_scaling_factor=2.5,
+    )
+    moe_fused = SimpleNamespace(
+        experts=SimpleNamespace(),
+        topk=SimpleNamespace(
+            e_score_correction_bias=bias,
+            topk_config=SimpleNamespace(apply_routed_scaling_factor_on_output=True),
+        ),
+        routed_scaling_factor=2.5,
+    )
+    hs = torch.zeros((2, 4), dtype=torch.bfloat16)
+    logits = torch.zeros((2, 4), dtype=torch.float32)
+    rt = _FakeRuntime()
+
+    with patch.dict(sys.modules, {"sglang.srt.layers.moe.topk": fake_topk_mod}):
+        runtime_hooks._launch_mega_moe_fp32(
+            rt,
+            moe_unfused,
+            hs,
+            SimpleNamespace(format=_FakeFmt.BYPASSED, router_logits=None),
+            logits,
+        )
+        ids = torch.zeros((2, 2), dtype=torch.int32)
+        weights = torch.ones((2, 2), dtype=torch.float32)
+        runtime_hooks._launch_mega_moe_fp32(
+            rt,
+            moe_unfused,
+            hs,
+            SimpleNamespace(
+                format=_FakeFmt.STANDARD, topk_ids=ids, topk_weights=weights
+            ),
+            None,
+        )
+        runtime_hooks._launch_mega_moe_fp32(
+            rt,
+            moe_fused,
+            hs,
+            SimpleNamespace(
+                format=_FakeFmt.STANDARD, topk_ids=ids, topk_weights=weights
+            ),
+            None,
+        )
+
+    assert len(calls) == 3
+    assert calls[0]["layer"] is moe_unfused.experts
+    assert calls[0]["router_logits"] is logits
+    assert calls[0]["routing_bias"] is bias
+    assert calls[0]["routed_scaling_factor"] == 2.5
+    assert calls[1]["router_logits"] is None
+    assert calls[1]["routing_bias"] is None
+    assert calls[1]["routed_scaling_factor"] == 2.5
+    assert calls[1]["topk_ids"] is ids
+    assert calls[1]["topk_weights"] is weights
+    assert calls[2]["routed_scaling_factor"] == 1.0
+
+
+def test_around_moe_forward_normal_handles_both_sglang_signatures():
+    orig_calls = []
+    flash_calls = []
+    hs = torch.zeros((4, 8), dtype=torch.bfloat16)
+    logits = torch.zeros((4, 16), dtype=torch.float32)
+    fake_topk_out = SimpleNamespace(format="bypassed", router_logits=logits)
+    moe = SimpleNamespace(
+        _glm5_next_moe_flash=True,
+        is_hash=False,
+        gate=lambda x, alloc: logits,
+        topk=lambda x, rl: fake_topk_out,
+    )
+
+    def fake_orig(self, hidden_states, alloc=None, *args, **kwargs):
+        orig_calls.append(kwargs)
+        return "orig"
+
+    def fake_run(self, hidden_states, alloc, **kwargs):
+        flash_calls.append(kwargs)
+        return "flash"
+
+    runtime_hooks._ACTIVE_SLOTS.add("moe_flash")
+    with (
+        patch.object(runtime_hooks, "can_precheck_mega_nvfp4_moe", return_value=True),
+        patch.object(runtime_hooks, "can_run_mega_nvfp4_moe", return_value=True),
+        patch.object(runtime_hooks, "_run_mega_moe_flash", side_effect=fake_run),
+    ):
+        # Fast path engages even when SGLang passes leave_output_sum=False.
+        out = runtime_hooks._around_moe_forward_normal(
+            fake_orig, moe, hs, None, skip_shared_experts=True, leave_output_sum=False
+        )
+        assert out == "flash"
+        assert len(flash_calls) == 1
+        assert flash_calls[0]["skip_shared_experts"] is True
+        assert flash_calls[0]["router_logits"] is logits
+        # Falls through cleanly when leave_output_sum=True without inventing kwargs.
+        out2 = runtime_hooks._around_moe_forward_normal(
+            fake_orig, moe, hs, None, leave_output_sum=True
+        )
+        assert out2 == "orig"
+        assert orig_calls == [{"leave_output_sum": True}]
+
+
+def test_no_sglang_opt_env_flags_in_glm5_next_package():
+    pkg_root = Path(spec.__file__).resolve().parent
+    for path in sorted(pkg_root.rglob("*.py")):
+        text = path.read_text()
+        assert "SGLANG_OPT_" not in text, f"unexpected SGLANG_OPT_* in {path}"
 
 
 def test_sm103_and_ll_dirs_do_not_reference_sm107():

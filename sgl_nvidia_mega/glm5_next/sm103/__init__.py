@@ -15,7 +15,7 @@ def cutlass_supported() -> tuple[bool, str]:
     """(ok, reason): False when cutlass is missing or not a validated version."""
     try:
         import cutlass
-    except Exception as e:  # noqa: BLE001
+    except ImportError as e:
         return False, f"cutlass-dsl not importable ({type(e).__name__})"
     ver = str(getattr(cutlass, "__version__", ""))
     if ver not in VALIDATED_CUTLASS_DSL:

@@ -7,5 +7,6 @@ NUM_EXPERTS = 288  # routed experts (9 warps x 32 lanes)
 TOP_K = 8  # experts per token
 ROUTED_SCALE = 2.5  # routed scaling factor
 SWIGLU_LIMIT = 10.0  # asymmetric gate upper / symmetric up clamp
-MAX_ROWS = 32  # packed engine max tokens (M <= 32)
+MOE_FLASH_MAX_M = 16  # default moe_flash dispatch ceiling (M <= 16)
+MAX_ROWS = 32  # packed engine / oneshot_ar_mhc max tokens (M <= 32)
 SUPPORTED_INTER = (256, 512, 1024)  # TP8=256 (q=4), TP4=512 (q=8), TP2=1024 (q=16)

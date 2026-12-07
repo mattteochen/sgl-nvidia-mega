@@ -1,26 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""SGLang Runtime Integration for `Nvfp4MoeSmallM_Flash` (GLM-5.3-Flash SM103 NVFP4 MoE).
-
-Environment flags:
-  SGLANG_OPT_MEGA_NVFP4_MOE_FLASH=1     Enable Nvfp4MoeSmallM_Flash for M <= MAX_M
-  SGLANG_OPT_MEGA_NVFP4_MOE_MAX_M=16    Max token count routed to Nvfp4MoeSmallM_Flash (<= 32)
-"""
+"""SGLang Runtime Integration for `Nvfp4MoeSmallM_Flash` (GLM-5.3-Flash SM103 NVFP4 MoE)."""
 
 from __future__ import annotations
 
 import logging
-import os
 import types
 from typing import Callable, Dict, Optional, Tuple
 
 import torch
 from sglang.srt.layers.layer_boundary.output import DeferredFinalize
 
-from sgl_nvidia_mega.glm5_next import env_bool
-
 from . import weights as W
-from .constants import HIDDEN, NUM_EXPERTS, SWIGLU_LIMIT, TOP_K
+from .constants import HIDDEN, MOE_FLASH_MAX_M, NUM_EXPERTS, SWIGLU_LIMIT, TOP_K
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
@@ -39,17 +31,8 @@ _RUNTIME: Optional[MegaMoeFlashRuntime] = None
 _LAYOUT_VERIFIED: set[int] = set()
 
 
-def is_mega_nvfp4_moe_enabled() -> bool:
-    return env_bool("SGLANG_OPT_MEGA_NVFP4_MOE_FLASH", default=False)
-
-
 def mega_nvfp4_moe_max_m() -> int:
-    raw = os.environ.get("SGLANG_OPT_MEGA_NVFP4_MOE_MAX_M", "16")
-    try:
-        v = int(raw)
-    except ValueError:
-        v = 16
-    return max(0, min(32, v))
+    return MOE_FLASH_MAX_M
 
 
 class MegaFp32DeferredFinalize(DeferredFinalize, frozen=True):
@@ -93,18 +76,21 @@ def _verify_trtllm_layout_once(device: torch.device, inter: int) -> None:
     def _process_like_server(gate, up, gate_sf, up_sf, w2, w2_sf):
         e = gate.shape[0]
         f8 = torch.float8_e4m3fn
-        p = lambda t: torch.nn.Parameter(t, requires_grad=False)
+
+        def _param(t):
+            return torch.nn.Parameter(t, requires_grad=False)
+
         dummy = torch.nn.Module()
-        dummy.w13_weight = p(torch.cat([up, gate], dim=1).contiguous())
-        dummy.w2_weight = p(w2.contiguous())
-        dummy.w13_weight_scale = p(
+        dummy.w13_weight = _param(torch.cat([up, gate], dim=1).contiguous())
+        dummy.w2_weight = _param(w2.contiguous())
+        dummy.w13_weight_scale = _param(
             torch.cat([up_sf, gate_sf], dim=1).view(f8).contiguous()
         )
-        dummy.w2_weight_scale = p(w2_sf.view(f8).contiguous())
+        dummy.w2_weight_scale = _param(w2_sf.view(f8).contiguous())
         ones = torch.ones(e, dtype=torch.float32, device=gate.device)
-        dummy.w2_input_scale_quant = p(ones.clone())
-        dummy.g1_alphas = p(ones.clone())
-        dummy.g1_alphas_up = p(ones.clone())
+        dummy.w2_input_scale_quant = _param(ones.clone())
+        dummy.g1_alphas = _param(ones.clone())
+        dummy.g1_alphas_up = _param(ones.clone())
         dummy.moe_runner_config = types.SimpleNamespace(
             is_gated=True, activation="silu"
         )
@@ -410,8 +396,6 @@ def get_mega_moe_flash_runtime(
     device: Optional[torch.device] = None,
 ) -> Optional[MegaMoeFlashRuntime]:
     global _RUNTIME
-    if not is_mega_nvfp4_moe_enabled():
-        return None
     if _RUNTIME is None:
         if not torch.cuda.is_available():
             return None
@@ -424,90 +408,122 @@ def get_mega_moe_flash_runtime(
 
 
 def prepare_nvfp4_moe_layer(layer, quant_method) -> bool:
-    """Pack FC2 records & precompile Nvfp4MoeSmallM_Flash for eligible GLM-5.3-Flash MoE layers."""
-    if not is_mega_nvfp4_moe_enabled():
-        return False
+    """Pack FC2 records & precompile Nvfp4MoeSmallM_Flash for GLM-5.3-Flash MoE layers.
+
+    Raises ``ValueError`` / ``RuntimeError`` on contract or preparation failures
+    instead of silently falling back.
+    """
     if getattr(layer, "_mega_fc2_records", None) is not None:
         return True
-    try:
-        if not torch.cuda.is_available():
-            return False
-        major, minor = torch.cuda.get_device_capability()
-        if (major, minor) < (10, 0):
-            return False
-        if not getattr(quant_method, "enable_flashinfer_trtllm_moe", False):
-            return False
-        if getattr(quant_method.quant_config, "use_per_token_activation", False):
-            return False
-        if int(getattr(layer, "num_experts", 0) or 0) != NUM_EXPERTS:
-            return False
-        if int(getattr(layer, "num_local_experts", 0) or 0) != NUM_EXPERTS:
-            return False
-        if int(getattr(layer, "moe_ep_size", 1) or 1) != 1:
-            return False
-        if int(getattr(layer, "top_k", 0) or 0) != TOP_K:
-            return False
-        if int(getattr(layer, "hidden_size", 0) or 0) != HIDDEN:
-            return False
-        padded_h = getattr(layer, "trtllm_padded_hidden_size", None)
-        if padded_h is not None and int(padded_h) != HIDDEN:
-            return False
-        inter = int(getattr(layer, "intermediate_size_per_partition", 0) or 0)
-        if inter not in (256, 512, 1024):
-            return False
-        rc = getattr(layer, "moe_runner_config", None)
-        if rc is None or not rc.is_gated or rc.activation != "silu":
-            return False
-        raw_lim = getattr(rc, "gemm1_clamp_limit", None)
-        if raw_lim is None:
-            raw_lim = getattr(rc, "swiglu_limit", None)
-        swiglu_limit = float(raw_lim) if raw_lim is not None else 0.0
-        # Verify per-expert scales exist and g1_alphas == g1_alphas_up
-        w2_in_q = getattr(layer, "w2_input_scale_quant", None)
-        if w2_in_q is None:
-            return False
-        if w2_in_q.numel() == 1:
-            w2_in_q_vec = (
-                w2_in_q.detach().to(torch.float32).expand(NUM_EXPERTS).contiguous()
-            )
-        elif w2_in_q.numel() == NUM_EXPERTS:
-            w2_in_q_vec = w2_in_q.detach().to(torch.float32).contiguous()
-        else:
-            return False
-        if hasattr(layer, "g1_alphas_up") and not torch.equal(
-            layer.g1_alphas.data, layer.g1_alphas_up.data
-        ):
-            return False
-
-        dev = layer.w2_weight.device
-        _verify_trtllm_layout_once(dev, inter)
-        layer._mega_fc2_records = W.fc2_records(
-            layer.w2_weight.data, layer.w2_weight_scale.data, inter=inter
+    rc = getattr(layer, "moe_runner_config", None)
+    if rc is None:
+        raise ValueError("Nvfp4MoeSmallM_Flash requires layer.moe_runner_config")
+    if not rc.is_gated or rc.activation != "silu":
+        raise ValueError(
+            f"Nvfp4MoeSmallM_Flash requires gated silu, got is_gated={rc.is_gated!r} "
+            f"activation={rc.activation!r}"
         )
-        layer._mega_w2_input_scale_quant = w2_in_q_vec
-        layer._mega_inter = inter
-        layer._mega_swiglu_limit = swiglu_limit
-
-        rt = get_mega_moe_flash_runtime(dev)
-        if rt is not None:
-            first = len(rt._engine_cache) == 0
-            rt.precompile_for_inter(inter=inter, swiglu_limit=swiglu_limit)
-            if first:
-                logger.info(
-                    "Nvfp4MoeSmallM_Flash: ready (inter=%d, swiglu_limit=%.2f, max_m=%d, nclusters=%d)",
-                    inter,
-                    swiglu_limit,
-                    rt.max_m,
-                    rt.nclusters,
-                )
-        return True
-    except Exception as e:
-        logger.warning(
-            "Nvfp4MoeSmallM_Flash: prepare_nvfp4_moe_layer skipped: %r",
-            e,
-            exc_info=True,
+    raw_lim = getattr(rc, "gemm1_clamp_limit", None)
+    if raw_lim is None:
+        raw_lim = getattr(rc, "swiglu_limit", None)
+    if raw_lim is None or abs(float(raw_lim) - SWIGLU_LIMIT) > 1e-6:
+        raise ValueError(
+            f"Nvfp4MoeSmallM_Flash requires swiglu_limit == {SWIGLU_LIMIT!r}, "
+            f"got {raw_lim!r}"
         )
-        return False
+    swiglu_limit = float(raw_lim)
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("Nvfp4MoeSmallM_Flash requires CUDA")
+    major, minor = torch.cuda.get_device_capability()
+    if (major, minor) < (10, 0):
+        raise RuntimeError(
+            f"Nvfp4MoeSmallM_Flash requires SM100+, got sm_{major}{minor}"
+        )
+    if not getattr(quant_method, "enable_flashinfer_trtllm_moe", False):
+        raise ValueError("Nvfp4MoeSmallM_Flash requires enable_flashinfer_trtllm_moe")
+    if getattr(quant_method.quant_config, "use_per_token_activation", False):
+        raise ValueError("Nvfp4MoeSmallM_Flash does not support per-token activation")
+    if int(getattr(layer, "num_experts", 0) or 0) != NUM_EXPERTS:
+        raise ValueError(
+            f"Nvfp4MoeSmallM_Flash requires {NUM_EXPERTS} experts, "
+            f"got {getattr(layer, 'num_experts', None)!r}"
+        )
+    if int(getattr(layer, "num_local_experts", 0) or 0) != NUM_EXPERTS:
+        raise ValueError(
+            f"Nvfp4MoeSmallM_Flash requires {NUM_EXPERTS} local experts, "
+            f"got {getattr(layer, 'num_local_experts', None)!r}"
+        )
+    if int(getattr(layer, "moe_ep_size", 1) or 1) != 1:
+        raise ValueError(
+            f"Nvfp4MoeSmallM_Flash requires moe_ep_size == 1, "
+            f"got {getattr(layer, 'moe_ep_size', None)!r}"
+        )
+    if int(getattr(layer, "top_k", 0) or 0) != TOP_K:
+        raise ValueError(
+            f"Nvfp4MoeSmallM_Flash requires top_k == {TOP_K}, "
+            f"got {getattr(layer, 'top_k', None)!r}"
+        )
+    if int(getattr(layer, "hidden_size", 0) or 0) != HIDDEN:
+        raise ValueError(
+            f"Nvfp4MoeSmallM_Flash requires hidden_size == {HIDDEN}, "
+            f"got {getattr(layer, 'hidden_size', None)!r}"
+        )
+    padded_h = getattr(layer, "trtllm_padded_hidden_size", None)
+    if padded_h is not None and int(padded_h) != HIDDEN:
+        raise ValueError(
+            f"Nvfp4MoeSmallM_Flash requires trtllm_padded_hidden_size == {HIDDEN}, "
+            f"got {padded_h!r}"
+        )
+    inter = int(getattr(layer, "intermediate_size_per_partition", 0) or 0)
+    if inter not in (256, 512, 1024):
+        raise ValueError(
+            f"Nvfp4MoeSmallM_Flash requires intermediate_size_per_partition in "
+            f"(256, 512, 1024), got {inter}"
+        )
+
+    w2_in_q = getattr(layer, "w2_input_scale_quant", None)
+    if w2_in_q is None:
+        raise ValueError("Nvfp4MoeSmallM_Flash requires layer.w2_input_scale_quant")
+    if w2_in_q.numel() == 1:
+        w2_in_q_vec = (
+            w2_in_q.detach().to(torch.float32).expand(NUM_EXPERTS).contiguous()
+        )
+    elif w2_in_q.numel() == NUM_EXPERTS:
+        w2_in_q_vec = w2_in_q.detach().to(torch.float32).contiguous()
+    else:
+        raise ValueError(
+            f"Nvfp4MoeSmallM_Flash requires w2_input_scale_quant numel in "
+            f"(1, {NUM_EXPERTS}), got {w2_in_q.numel()}"
+        )
+    if hasattr(layer, "g1_alphas_up") and not torch.equal(
+        layer.g1_alphas.data, layer.g1_alphas_up.data
+    ):
+        raise ValueError("Nvfp4MoeSmallM_Flash requires g1_alphas == g1_alphas_up")
+
+    dev = layer.w2_weight.device
+    _verify_trtllm_layout_once(dev, inter)
+    layer._mega_fc2_records = W.fc2_records(
+        layer.w2_weight.data, layer.w2_weight_scale.data, inter=inter
+    )
+    layer._mega_w2_input_scale_quant = w2_in_q_vec
+    layer._mega_inter = inter
+    layer._mega_swiglu_limit = swiglu_limit
+
+    rt = get_mega_moe_flash_runtime(dev)
+    if rt is None:
+        raise RuntimeError("Nvfp4MoeSmallM_Flash failed to initialize runtime")
+    first = len(rt._engine_cache) == 0
+    rt.precompile_for_inter(inter=inter, swiglu_limit=swiglu_limit)
+    if first:
+        logger.info(
+            "Nvfp4MoeSmallM_Flash: ready (inter=%d, swiglu_limit=%.2f, max_m=%d, nclusters=%d)",
+            inter,
+            swiglu_limit,
+            rt.max_m,
+            rt.nclusters,
+        )
+    return True
 
 
 def get_routing_bias(moe_module) -> Optional[torch.Tensor]:
@@ -529,12 +545,8 @@ def get_routing_bias(moe_module) -> Optional[torch.Tensor]:
     return None
 
 
-def can_run_mega_nvfp4_moe(
-    moe_module, hidden_states: torch.Tensor, topk_output
-) -> bool:
-    """Fast eligibility check in DeepseekV2MoE forward (0 syncs, CUDA-graph safe)."""
-    if not is_mega_nvfp4_moe_enabled():
-        return False
+def can_precheck_mega_nvfp4_moe(moe_module, hidden_states: torch.Tensor) -> bool:
+    """Fast pre-gate eligibility check (0 syncs, CUDA-graph safe)."""
     experts = getattr(moe_module, "experts", None)
     if experts is None or getattr(experts, "_mega_fc2_records", None) is None:
         return False
@@ -551,6 +563,15 @@ def can_run_mega_nvfp4_moe(
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
     if is_batch_invariant_mode_enabled():
+        return False
+    return True
+
+
+def can_run_mega_nvfp4_moe(
+    moe_module, hidden_states: torch.Tensor, topk_output
+) -> bool:
+    """Fast eligibility check in DeepseekV2MoE forward (0 syncs, CUDA-graph safe)."""
+    if not can_precheck_mega_nvfp4_moe(moe_module, hidden_states):
         return False
     from sglang.srt.layers.moe.topk import TopKOutputFormat
 

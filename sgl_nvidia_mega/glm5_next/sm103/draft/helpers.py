@@ -1,16 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Low-latency helpers for GLM-5.3-Flash NVFP4 on GB300 SM103.
-
-Independently env-gated flags (all opt-in, default off):
-  SGLANG_OPT_ONESHOT_AR_MHC=1           Fused 1-shot sentinel AR + single-pass mHC (TP2/TP4/TP8, M<=32)
-  SGLANG_OPT_DEFER_MOE_FINALIZE=1       Fold NVFP4 MoE finalize + shared add into fused AR + mHC
-  SGLANG_OPT_FLASH_TGV_DISPATCH=1       SM103 BF16 dense & LM head TGV dispatch plan
-  SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT=1  Bit-exact NextN draft_extend post-attn row pruning
-  SGLANG_OPT_ROW_PARALLEL_EH_PROJ=1     Row-parallel sharded NextN eh_proj (TP2/TP4)
-  SGLANG_OPT_KDA_CLUSTER_VERIFY=1       SM103 KDA cluster-split verify
-  SGLANG_OPT_EH_NORM_SM103=1            Dual-half SM103 EH norm (PDL off)
-"""
+"""Low-latency helpers for GLM-5.3-Flash NVFP4 on GB300 SM103."""
 
 from __future__ import annotations
 
@@ -20,7 +10,6 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
-from sgl_nvidia_mega.glm5_next import env_bool
 from sgl_nvidia_mega.glm5_next.ll import gemm_plan
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
@@ -39,48 +28,16 @@ SGLANG_READS = {
 logger = logging.getLogger(__name__)
 
 
-def opt_oneshot_ar_mhc() -> bool:
-    return env_bool("SGLANG_OPT_ONESHOT_AR_MHC", default=False)
-
-
-def opt_defer_moe_finalize() -> bool:
-    return env_bool("SGLANG_OPT_DEFER_MOE_FINALIZE", default=False)
-
-
-def opt_flash_tgv_dispatch() -> bool:
-    return env_bool("SGLANG_OPT_FLASH_TGV_DISPATCH", default=False)
-
-
-def opt_draft_extend_row_select() -> bool:
-    return env_bool("SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT", default=False)
-
-
-def opt_row_parallel_eh_proj() -> bool:
-    return env_bool("SGLANG_OPT_ROW_PARALLEL_EH_PROJ", default=False)
-
-
-def opt_kda_cluster_verify() -> bool:
-    return env_bool("SGLANG_OPT_KDA_CLUSTER_VERIFY", default=False)
-
-
-def opt_eh_norm_sm103() -> bool:
-    return env_bool("SGLANG_OPT_EH_NORM_SM103", default=False)
-
-
 # ---------------------------------------------------------------------------
 # 1. Calibrated GB300 SM103 BF16 Dense & LM Head TGV Dispatch
 # ---------------------------------------------------------------------------
 def flash_tgv_decision(m: int, n: int, k: int) -> Optional[bool]:
-    """Return True/False if SGLANG_OPT_FLASH_TGV_DISPATCH overrides (m, n, k), else None."""
-    if not opt_flash_tgv_dispatch():
-        return None
+    """Return True/False if the GLM-5.3-Flash TGV plan overrides (m, n, k), else None."""
     return gemm_plan.tgv_decision(m, n, k)
 
 
 def flash_tgv_tactic(m: int, n: int, k: int) -> Optional[int]:
     """Return calibrated SM103 TGV tactic for (m, n, k), or None for default ladder."""
-    if not opt_flash_tgv_dispatch():
-        return None
     return gemm_plan.tgv_tactic(m, n, k)
 
 
@@ -91,9 +48,7 @@ def compute_lm_head_with_tgv(
     *,
     want_fp32: bool,
 ) -> Optional[torch.Tensor]:
-    """Optional SM103 TGV fast path for BF16 lm_head (``[M, 4096] x [N, 4096]``)."""
-    if not opt_flash_tgv_dispatch():
-        return None
+    """SM103 TGV fast path for BF16 lm_head (``[M, 4096] x [N, 4096]``)."""
     if (
         not hidden_states.is_cuda
         or hidden_states.dtype != torch.bfloat16
@@ -135,8 +90,6 @@ def compute_lm_head_with_tgv(
 # ---------------------------------------------------------------------------
 def compute_draft_extend_select_index(forward_batch) -> Optional[torch.Tensor]:
     """Return 1-D select_index [bs] for draft-extend forward modes, or None."""
-    if not opt_draft_extend_row_select():
-        return None
     fm = getattr(forward_batch, "forward_mode", None)
     if fm is None:
         return None
@@ -223,8 +176,6 @@ class RowParallelEhProjModule(torch.nn.Module):
 
 def install_row_parallel_eh_proj(draft_model) -> bool:
     """Replace draft_model.model.eh_proj with RowParallelEhProjModule after weight load."""
-    if not opt_row_parallel_eh_proj():
-        return False
     from sglang.srt.layers.dp_attention import is_dp_attention_enabled
     from sglang.srt.runtime_context import get_parallel
 
