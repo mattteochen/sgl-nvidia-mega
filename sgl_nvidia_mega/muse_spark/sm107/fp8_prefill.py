@@ -138,14 +138,20 @@ SGLANG_READS = {
 # fused producers (MUSE_VR_FP8_PREFILL_B3) extend. Neither the NPU branches of the sequence-parallel GEMMs nor the
 # dispatch's autotuned path for at most 16 rows under graph capture is on these paths (passes above MIN_TOKENS).
 SGLANG_MIRRORS = {
-    "srt/layers/layernorm_sp.py:column_parallel_g_matmul": "05b641b21a3de750",
+    # sgl-project/sglang#52182 adds SM90-only fused all-gather paths (attributes set only with the Hopper kernels).
+    "srt/layers/layernorm_sp.py:column_parallel_g_matmul": (
+        "05b641b21a3de750",
+        "418965005cabc0b2",
+    ),
     "kernels/ops/communication/sp_collective_gemm.py:all_gather_matmul": "0b9264fbb864e38f",
     "kernels/ops/communication/sp_collective_gemm.py:_all_gather_matmul_cublas": "225a7f48ac42cf29",
     "srt/layers/quantization/unquant.py:_bf16_gemm_dispatch_impl": "7f678770cd557687",
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "3878afc5a00035cb",
+    # sgl-project/sglang#52182 retunes the launch on SM90 only.
     "kernels/ops/layernorm/muse_spark_norm_residual_jit.py:fused_norm_residual": (
         "975cd488a7dc2b2a",
         "2c23bbac7ad02b49",
+        "9faaa0590d447a05",
     ),
 }
 

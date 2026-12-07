@@ -32,6 +32,8 @@ import torch
 from cutlass import Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ..k3.common.host import fake, stream, to_cute
 from ..k3.common.primitives import (
     alloc,
@@ -314,11 +316,12 @@ class RankTopK:
 
 
 @cache
+@compile_factory
 def compile_rank_topk(rows, width, tp, num_org, local, topk=TOPK):
     head_out = fake((rows, width), (width, 1))
     box = fake((tp, rows, 2 * topk), (rows * 2 * topk, 2 * topk, 1), torch.int32)
     args = (head_out, box, cutlass.Int64(0), cutlass.Int32(0), cutlass.Int32(0))
-    return cute.compile(RankTopK(num_org, local, topk), *args, make_fake_stream())
+    return cached_compile(RankTopK(num_org, local, topk), *args, make_fake_stream())
 
 
 class DraftHead:

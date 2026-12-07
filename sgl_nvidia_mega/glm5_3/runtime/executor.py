@@ -108,7 +108,12 @@ SGLANG_READS = {
 # The SGLang function bodies this module's stock steps copy, by the digest of their
 # code (test/unit/test_contract.py pins them)
 SGLANG_MIRRORS = {
-    "srt/models/deepseek_v2.py:DeepseekV2Model.forward": "25335aebe84fee87",
+    "srt/models/deepseek_v2.py:DeepseekV2Model.forward": (
+        "25335aebe84fee87",
+        # sgl-project/sglang#47271: optional final-layer auxiliary capture;
+        # _covered refuses capture_aux_hidden_states, so the tail is unchanged
+        "a445cf01d19e5313",
+    ),
     "srt/models/deepseek_v2.py:DeepseekV2ForCausalLM.forward": "bbdd93599bb4ff3d",
 }
 

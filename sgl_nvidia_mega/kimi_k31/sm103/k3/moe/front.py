@@ -5,6 +5,7 @@ and the latent shard into a multicast mailbox row; the routing kernel polls all 
 logits, ranks the top16 (sigmoid + bias, renormalized) and Lamport-copies the latent."""
 
 import functools
+import logging
 
 import cutlass as c
 import cutlass.cute as cute
@@ -12,19 +13,19 @@ import torch
 from cutlass import Int32, Uint32, Uint64
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ..common.host import fake, stream, to_cute
-from ..common.mailbox import (
-    poll,
-    rearm,
-    rearm_fence,
-    rearm_fence_end,
-)
+from ..common.mailbox import fetch, rearm
 from ..common.policy import batch_table
 from ..common.primitives import (
+    DEADLINE_POLL_INTERVAL,
     alloc,
     asm,
     bits_float,
+    fail_stop,
     float_bits,
+    global_timer_ns,
     launch,
     redux,
     store_words,
@@ -57,10 +58,40 @@ def ordered(score):
     return key
 
 
+@cute.jit
+def poll(base, stride, count: c.Constexpr[int], deadline_ns: c.Constexpr[int]):
+    """Lamport-poll ``count`` 16-byte fragments at base + i*stride (elements); all
+    loads issue before any check and only dirty fragments re-poll. A missed
+    publication fail-stops after ``deadline_ns``. Unlike ``mailbox.poll``, the clock
+    starts at the first sampled check (every DEADLINE_POLL_INTERVAL retries), so a
+    wait shorter than one interval reads no timer: route and copy sit on the
+    poll -> top16 -> experts chain."""
+    values = cute.make_rmem_tensor((count, 4), Uint32)
+    pending = Uint32(0)
+    for i in c.range_constexpr(count):
+        pending = pending | fetch(values, i, base + i * stride)
+    started, polls = c.Int64(0), Int32(0)
+    while pending != 0:
+        polls += Int32(1)
+        if c.const_expr(deadline_ns > 0):
+            if (polls & Int32(DEADLINE_POLL_INTERVAL - 1)) == 0:
+                now = global_timer_ns()
+                if started == 0:
+                    started = now
+                if now - started > c.Int64(deadline_ns):
+                    fail_stop()
+        again = Uint32(0)
+        for i in c.range_constexpr(count):
+            if (pending >> i) & 1:
+                again = again | fetch(values, i, base + i * stride)
+        pending = again
+    return values
+
+
 class RouteSitu:
     def __init__(
         self, batch, shared, renorm, early, roles, polled, plan=False, deadline_ns=0,
-        bounded=False, fp32=False,
+        fp32=False,
     ):  # fmt: skip
         # B>8: few registers, so routing CTAs co-reside with the front and the fused
         # shared expert, and polled logits skip the front's completion wait.
@@ -72,7 +103,6 @@ class RouteSitu:
         # plan: the copy role also writes the latent as MXFP8 into the experts' plan.
         self.early, self.polled, self.plan = early, polled, plan
         self.deadline_ns = deadline_ns
-        self.bounded = bounded and polled
         self.roles = tuple(r for r, on in zip(("route", "copy", "situ"), roles) if on)
 
     @cute.jit
@@ -152,120 +182,38 @@ class RouteSitu:
             offset += cute.arch.popc(ballots[i])
         cute.arch.sync_threads()
         n = found[0]
-        large = Int32(0)
-        if c.const_expr(self.bounded):
-            large = Int32(n > 64)
-            if large != 0:
-                self.radix(key, sig, chosen, picked, counts)
-        if large == 0:
-            if n <= 32:  # usually: 8 threads per candidate, 4 slots each
-                part, index = tid % 8, tid // 8
+        if n <= 32:  # usually: 8 threads per candidate, 4 slots each
+            part, index = tid % 8, tid // 8
+            mine, rank = Uint64(0), Int32(0)
+            if index < n:
+                mine = Uint64(dense[index])
+            for k in c.range_constexpr(4):  # slots past n do not count
+                j = part + 8 * k
+                rank += Int32((j < n) & (Uint64(dense[j]) > mine))
+            for shift in c.range_constexpr(3):
+                rank += cute.arch.shuffle_sync_bfly(rank, 1 << shift)
+            if (part == 0) & (index < n) & (rank < 16):
+                expert = Int32(~Uint32(mine))
+                chosen[rank], picked[rank] = expert, sig[expert]
+        else:
+            part = tid % 4
+            for first in c.range(0, n, 64, unroll=1):
+                index = first + tid // 4
                 mine, rank = Uint64(0), Int32(0)
                 if index < n:
                     mine = Uint64(dense[index])
-                for k in c.range_constexpr(4):  # slots past n do not count
-                    j = part + 8 * k
-                    rank += Int32((j < n) & (Uint64(dense[j]) > mine))
-                for shift in c.range_constexpr(3):
-                    rank += cute.arch.shuffle_sync_bfly(rank, 1 << shift)
+                if n <= 64:  # every load issues at once; slots past n do not count
+                    for k in c.range_constexpr(16):
+                        j = part + 4 * k
+                        rank += Int32((j < n) & (Uint64(dense[j]) > mine))
+                else:
+                    for j in c.range(part, n, 4, unroll=2):
+                        rank += Int32(Uint64(dense[j]) > mine)
+                rank += cute.arch.shuffle_sync_bfly(rank, 1)
+                rank += cute.arch.shuffle_sync_bfly(rank, 2)
                 if (part == 0) & (index < n) & (rank < 16):
                     expert = Int32(~Uint32(mine))
                     chosen[rank], picked[rank] = expert, sig[expert]
-            else:
-                part = tid % 4
-                for first in c.range(0, n, 64, unroll=1):
-                    index = first + tid // 4
-                    mine, rank = Uint64(0), Int32(0)
-                    if index < n:
-                        mine = Uint64(dense[index])
-                    if n <= 64:  # every load issues at once; slots past n do not count
-                        for k in c.range_constexpr(16):
-                            j = part + 4 * k
-                            rank += Int32((j < n) & (Uint64(dense[j]) > mine))
-                    else:
-                        for j in c.range(part, n, 4, unroll=2):
-                            rank += Int32(Uint64(dense[j]) > mine)
-                    rank += cute.arch.shuffle_sync_bfly(rank, 1)
-                    rank += cute.arch.shuffle_sync_bfly(rank, 2)
-                    if (part == 0) & (index < n) & (rank < 16):
-                        expert = Int32(~Uint32(mine))
-                        chosen[rank], picked[rank] = expert, sig[expert]
-        cute.arch.sync_threads()
-
-    @cute.jit
-    def radix(self, key, sig, chosen, picked, counts):
-        """Bound the large-candidate fallback: exact 32-bit radix selection.
-
-        Polled rows give each thread four consecutive expert ids. Equal scores
-        select lower ids; selected rows publish in expert-id order. The normal
-        <=64-candidate path retains its existing ranking and rounding.
-        """
-        tid, _, _ = cute.arch.thread_idx()
-        warp, lane = tid // 32, tid % 32
-        prefix, mask, left = Uint32(0), Uint32(0), Int32(16)
-        for j in c.range(32, unroll=1):
-            bit, total = Uint32(1) << (31 - j), Int32(0)
-            for i in c.range_constexpr(4):
-                active = (4 * tid + i < 896) & ((key[i] & mask) == prefix)
-                votes = cute.arch.vote_ballot_sync(active & ((key[i] & bit) != 0))
-                total += Int32(cute.arch.popc(votes))
-            if lane == 0:
-                counts[warp] = total
-            cute.arch.sync_threads()
-            total = Int32(0)
-            for w in c.range_constexpr(8):
-                total += counts[w]
-            if total >= left:
-                prefix |= bit
-            else:
-                left -= total
-            mask |= bit
-            cute.arch.sync_threads()
-
-        equal, selected = (cute.make_rmem_tensor(4, Int32) for _ in range(2))
-        local = Int32(0)
-        for i in c.range_constexpr(4):
-            equal[i] = Int32((4 * tid + i < 896) & (key[i] == prefix))
-            local += equal[i]
-        scan = local
-        for shift in c.range_constexpr(5):
-            other = cute.arch.shuffle_sync_up(scan, 1 << shift)
-            if lane >= 1 << shift:
-                scan += other
-        if lane == 31:
-            counts[warp] = scan
-        cute.arch.sync_threads()
-        before = scan - local
-        for w in c.range_constexpr(7):
-            if warp > w:
-                before += counts[w]
-        total = Int32(0)
-        for i in c.range_constexpr(4):
-            keep = (4 * tid + i < 896) & (
-                (key[i] > prefix) | ((equal[i] != 0) & (before < left))
-            )
-            selected[i] = Int32(keep)
-            before += equal[i]
-            total += selected[i]
-        # All readers retire before the same warp-count storage is reused.
-        cute.arch.sync_threads()
-        scan = total
-        for shift in c.range_constexpr(5):
-            other = cute.arch.shuffle_sync_up(scan, 1 << shift)
-            if lane >= 1 << shift:
-                scan += other
-        if lane == 31:
-            counts[warp] = scan
-        cute.arch.sync_threads()
-        slot = scan - total
-        for w in c.range_constexpr(7):
-            if warp > w:
-                slot += counts[w]
-        for i in c.range_constexpr(4):
-            if selected[i] != 0:
-                expert = 4 * tid + i
-                chosen[slot], picked[slot] = expert, sig[expert]
-            slot += selected[i]
         cute.arch.sync_threads()
 
     @cute.jit
@@ -301,12 +249,14 @@ class RouteSitu:
                 words += [hi[i, k] for k in range(4)]
                 store_words(dst + 4, words[4:])
             store_words(dst, words[:4])
+            # No re-arm fence here or after the logits re-arm in route: the slots' next
+            # remote write is the next MoE layer's front GEMM, which runs only after this
+            # grid completes (every kernel between them calls griddepcontrol.wait).
             rearm(base + i * stride)
             if c.const_expr(self.fp32):
                 rearm(base + i * stride + 8)
             if c.const_expr(plan is not None):
                 plan_chunk(plan, token, tid + 256 * i, words, fp32=self.fp32)
-        rearm_fence()
 
     @cute.jit
     def route(self, logits, bias, ids, weights, scale, token, tid, mailbox):
@@ -320,7 +270,7 @@ class RouteSitu:
         counts = alloc(smem, Int32, 8)
         cutoff = alloc(smem, Uint32, 1)
         chosen = alloc(smem, Int32, 16)
-        if c.const_expr(self.lean or self.bounded):
+        if c.const_expr(self.lean):
             found, picked = alloc(smem, Int32, 1), alloc(smem, c.Float32, 16)
         # Thread t owns experts t + 256 i, or 4 t + i when polling 16-byte chunks.
         offsets = cute.make_rmem_tensor(4, c.Float32)
@@ -341,7 +291,7 @@ class RouteSitu:
                     + tid * 8
                 )
                 got = poll(cell, 0, 1, self.deadline_ns)
-                rearm(cell)  # fenced once top16 is published (late_fence)
+                rearm(cell)
                 for i in c.range_constexpr(4):
                     raw[i] = bits_float(got[0, i])
                 if c.const_expr(self.lean):  # all four experts: one block, no branches
@@ -386,7 +336,6 @@ class RouteSitu:
             dense = view(cand.iterator, 0, Uint64, (1024,))
             self.select(key, cutoff[0], (dense, sig, chosen, picked, found, counts))
             self.publish(chosen, picked, ids, weights, scale, token)
-            self.late_fence()
             return
         threshold, offset = cutoff[0], Int32(0)
         for i in c.range_constexpr(4):
@@ -401,71 +350,53 @@ class RouteSitu:
         if lane == 0:
             counts[warp] = offset
         cute.arch.sync_threads()
-        large = Int32(0)
-        if c.const_expr(self.bounded):
-            candidates = Int32(0)
-            for w in c.range_constexpr(8):
-                candidates += counts[w]
-            large = Int32(candidates > 64)
-            if large != 0:
-                self.radix(key, sig, chosen, picked, counts)
-                self.publish(chosen, picked, ids, weights, scale, token)
-        if large == 0:
-            if warp == 0:
-                n = Int32(0)
+        if warp == 0:
+            n = Int32(0)
+            for v in c.range_constexpr(8):
+                n += counts[v]
+            for half in c.range_constexpr(2):  # compact the regions densely
+                index = lane + 32 * half
+                rest, region = Int32(index), Int32(0)
                 for v in c.range_constexpr(8):
-                    n += counts[v]
-                for half in c.range_constexpr(2):  # compact the regions densely
-                    index = lane + 32 * half
-                    rest, region = Int32(index), Int32(0)
+                    if (region == v) & (rest >= counts[v]):
+                        rest -= counts[v]
+                        region += 1
+                value = Uint64(0)
+                if index < n:
+                    value = cand[region, rest]
+                dense[index] = value
+            cute.arch.sync_warp()
+            if n <= 64:
+                for half in c.range_constexpr(2):
+                    mine, rank = dense[lane + 32 * half], Int32(0)
+                    for j in c.range_constexpr(64):
+                        rank += Int32(dense[j] > mine)
+                    if (lane + 32 * half < n) & (rank < 16):
+                        chosen[rank] = Int32(~Uint32(mine))
+            else:  # rare: rank every candidate against all regions
+                for q in range(lane, n, 32):
+                    rest, region = Int32(q), Int32(0)
                     for v in c.range_constexpr(8):
                         if (region == v) & (rest >= counts[v]):
                             rest -= counts[v]
                             region += 1
-                    value = Uint64(0)
-                    if index < n:
-                        value = cand[region, rest]
-                    dense[index] = value
-                cute.arch.sync_warp()
-                if n <= 64:
-                    for half in c.range_constexpr(2):
-                        mine, rank = dense[lane + 32 * half], Int32(0)
-                        for j in c.range_constexpr(64):
-                            rank += Int32(dense[j] > mine)
-                        if (lane + 32 * half < n) & (rank < 16):
-                            chosen[rank] = Int32(~Uint32(mine))
-                else:  # rare: rank every candidate against all regions
-                    for q in range(lane, n, 32):
-                        rest, region = Int32(q), Int32(0)
-                        for v in c.range_constexpr(8):
-                            if (region == v) & (rest >= counts[v]):
-                                rest -= counts[v]
-                                region += 1
-                        mine, rank = cand[region, rest], Int32(0)
-                        for v in c.range_constexpr(8):
-                            for j in range(counts[v]):
-                                rank += Int32(cand[v, j] > mine)
-                        if rank < 16:
-                            chosen[rank] = Int32(~Uint32(mine))
-                cute.arch.sync_warp()
-                expert, value = chosen[lane % 16], c.Float32(0)
-                if lane < 16:
-                    ids[token, lane] = expert
-                    value = sig[expert]
-                total = value
-                for shift in c.range_constexpr(4):
-                    total += cute.arch.shuffle_sync_bfly(total, 1 << shift)
-                if lane < 16:
-                    value = router_weight(value, total, scale, renorm=self.renorm)
-                    weights[token, lane] = c.BFloat16(value)
-        self.late_fence()
-
-    @cute.jit
-    def late_fence(self):
-        """The logits re-arm's fence after the top16, off the poll -> rank chain; the slot's next
-        remote write is the next MoE layer's front GEMM."""
-        if c.const_expr(self.polled):
-            rearm_fence_end()
+                    mine, rank = cand[region, rest], Int32(0)
+                    for v in c.range_constexpr(8):
+                        for j in range(counts[v]):
+                            rank += Int32(cand[v, j] > mine)
+                    if rank < 16:
+                        chosen[rank] = Int32(~Uint32(mine))
+            cute.arch.sync_warp()
+            expert, value = chosen[lane % 16], c.Float32(0)
+            if lane < 16:
+                ids[token, lane] = expert
+                value = sig[expert]
+            total = value
+            for shift in c.range_constexpr(4):
+                total += cute.arch.shuffle_sync_bfly(total, 1 << shift)
+            if lane < 16:
+                value = router_weight(value, total, scale, renorm=self.renorm)
+                weights[token, lane] = c.BFloat16(value)
 
 
 # Front GEMM geometry "ks.kb.tg.rt.ch" per batch, by packed rows (TP8 560, TP16 288),
@@ -531,6 +462,7 @@ def front_geometry(batch, n, ks, kb=None, tg=None, rt=None, ch=None):
 
 
 @functools.cache
+@compile_factory
 def compile_route(
     batch,
     shared,
@@ -540,7 +472,6 @@ def compile_route(
     polled=False,
     plan=False,
     deadline_ns=0,
-    bounded=False,
     fp32=False,
 ):
     kernel = RouteSitu(
@@ -552,7 +483,6 @@ def compile_route(
         polled,
         plan,
         deadline_ns,
-        bounded,
         fp32,
     )
     f32 = c.Float32
@@ -564,10 +494,11 @@ def compile_route(
     args += (fake((batch, shared)), *(f32(v) for v in (1, 4, 25)))
     args += (fake((PLAN_BYTES,), None, c.Uint8),) * plan + (make_fake_stream(),)
     with torch.accelerator.device_index(device):
-        return cute.compile(kernel, *args)
+        return cached_compile(kernel, *args)
 
 
 @functools.cache
+@compile_factory
 def compile_publish(n, split, valid, batch, device, ks, geometry=None):
     """Front GEMM that only publishes; routing then runs in the polled kernel."""
     rt, kq, staged, tg, ch = geometry or front_geometry(batch, n, ks)
@@ -578,7 +509,11 @@ def compile_publish(n, split, valid, batch, device, ks, geometry=None):
     args: tuple = (fake((batch, 7168)), fake((n, 7168)), fake((1, 64, width)))
     args += (c.Int64(0), c.Int32(0), c.Int32(0), fake((batch, 896), None, c.Float32))
     with torch.accelerator.device_index(device):
-        return cute.compile(kernel, *args, make_fake_stream())
+        return cached_compile(kernel, *args, make_fake_stream())
+
+
+logger = logging.getLogger(__name__)
+_DPUSH_LOGGED = []
 
 
 class SharedFront:
@@ -623,6 +558,7 @@ class SharedFront:
             self.merged_args = to_cute(self.merged_maps, 64), to_cute(self.unused)
             geometry = (n, n - shard, valid, box.buffer.shape[-1])
         self.plans: dict[int, tuple] = {}
+        self.pushed: dict[int, tuple] = {}  # prepare_push
         for b in batches:
             views = tuple(t[:b] for t in storage)
             logits, gate, ids, weights, h, _, latent = map(to_cute, views)
@@ -630,16 +566,7 @@ class SharedFront:
             planned = plan is not None and (b > 8 or plan_b8(tp, b))
             roles = (True, True, False)
             route = compile_route(
-                b,
-                shared,
-                renorm,
-                roles,
-                dev,
-                True,
-                planned,
-                deadline_ns,
-                bounded=q > 1 and b in (8, 16),
-                fp32=tp == 8,
+                b, shared, renorm, roles, dev, True, planned, deadline_ns, fp32=tp == 8
             )
             situ = compile_route(
                 b,
@@ -679,6 +606,52 @@ class SharedFront:
         route(*args, *extra, s)
         return views[2], views[3], views[6]
 
+    def prepare_push(self, tail, free_sms=None):
+        """Batches whose split-K shared down GEMM stores its rows into the tail's RS mailboxes
+        itself (``PreparedProjection.run_push``) instead of a push launch after it: the same
+        bytes in the same slots. Applies where the tail takes the shared rows through RS
+        mailboxes (``tail.pushers``), the shared expert is the split-K chain and the down
+        tactic has the peer-storing variant (split 1, BF16); other published batches keep
+        the push launch after the GEMM.
+        Ordering: layer o's RS parity is re-armed by tail o + 1 (its re-arm fence) and
+        written next by layer o + 3's down GEMM, whose side stream starts after that
+        layer's o-proj; that o-proj's all-reduce needs every peer's o-proj of the same
+        layer, which runs after griddepcontrol waits that include the re-arming tail's
+        completion. So a peer store cannot precede the re-arm it overwrites.
+        ``free_sms[b]``: the SMs the down GEMM has while it runs beside B{b}'s experts; with
+        fewer than its tiles, its tiles share that many persistent CTAs (no waves)."""
+        self.pushed = {}
+        tp = 6144 // self.shared
+        free_sms = free_sms or {}
+        for b in self.plans:
+            if b in tail.pushers and self.chained(b) and self.down.pushable(b):
+                self.pushed[b] = self.down.push_kernel(b, tp, free_sms.get(b))
+        if not _DPUSH_LOGGED:  # once, not per layer
+            _DPUSH_LOGGED.append(True)
+            # chained batches the peer-storing GEMM does not cover; fused batches store
+            # the rows in the fused kernel
+            launched = sorted(
+                b for b in tail.pushers if b not in self.pushed and self.chained(b)
+            )
+            persistent = {
+                b: self.down.persistent_ctas(b, free_sms.get(b)) for b in self.pushed
+            }
+            logger.info(
+                "NVIDIA megakernel: shared down rows peer-stored into the tail RS mailboxes "
+                "B%s; push launch after the down GEMM B%s; persistent down CTAs %s",
+                sorted(self.pushed),
+                launched,
+                {b: n for b, n in persistent.items() if n},
+            )
+
+    def down_rows(self, h, rows, tail):
+        """The split-K shared down rows into ``rows`` and the tail's RS mailboxes."""
+        if rows.shape[0] in self.pushed:
+            code, ring = self.pushed[rows.shape[0]], (*tail.ring, Int32(CAP))
+            return self.down.run_push(code, h, rows, tail.peers, *ring)
+        tail.push(self.down.run(h, rows))
+        return rows
+
     def merged_batch(self, batch):
         return batch in self.merged
 
@@ -708,9 +681,7 @@ class SharedFront:
             return views[5], lambda: down(args[7], maps, *mailbox, stream(self.device))
         self.gate_up.run(x, views[1])
         situ(*args, s)
-        shared = self.down.run(views[4], views[5])
-        tail.push(shared)
-        return shared, None
+        return self.down_rows(views[4], views[5], tail), None
 
     def shared_halves(self, x, tail):
         """The split-K chain of a chained batch in two launches, each on the stream current
@@ -723,6 +694,6 @@ class SharedFront:
             situ(*args, stream(self.device))
 
         def down():
-            tail.push(self.down.run(views[4], views[5]))
+            self.down_rows(views[4], views[5], tail)
 
         return views[5], gate, down

@@ -10,6 +10,8 @@ import torch
 from cutlass.cute.runtime import make_fake_stream
 from sglang.srt.distributed.parallel_state import get_tp_group
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from .host import architecture, fake
 from .primitives import launch
 
@@ -41,13 +43,14 @@ class EmbeddingGather:
 
 
 @cache
+@compile_factory
 def compile_gather(dtype, shard, arch):
     batch = cute.sym_int32()
     args: tuple = (fake((batch,), None, dtype, dtype.itemsize), fake((shard, 7168)))
     args += (fake((batch, 7168)), c.Int64(0), c.Int64(0))
     stream = make_fake_stream(use_tvm_ffi_env_stream=True)
     options = f"--gpu-arch={arch} --enable-tvm-ffi"
-    return cute.compile(EmbeddingGather(), *args, stream, options=options)
+    return cached_compile(EmbeddingGather(), *args, stream, options=options)
 
 
 class PreparedEmbedding:

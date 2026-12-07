@@ -46,12 +46,14 @@ def dcp_topk_merge_buffer_numel(
     num_ranks: int, max_rows: int, topk: int, cand_k: int
 ) -> int:
     """int64 entries of the symmetric buffer: two parities of max_rows row slots,
-    each holding every rank's candidates and this rank's full local top-k."""
+    each holding every rank's candidates and this rank's full local top-k (split
+    mode: also every candidate's slot, so pass 2 x cand_k)."""
     return 2 * max_rows * (num_ranks * cand_k + topk)
 
 
 def dcp_topk_merge(
     candidates: torch.Tensor,
+    local_scores: torch.Tensor,
     global_lens: torch.Tensor,
     page_table: torch.Tensor,
     *,
@@ -66,12 +68,16 @@ def dcp_topk_merge(
     span: int,
     cand_k: int,
     split: bool = False,
+    release_at_entry: bool = False,
 ) -> None:
     """Merge one batch of rows; every rank of the group must call it with the
     same rows, in the same order.
 
     ``candidates``: [rows, topk, 2] int32 (fp32 score bits, global position or
-    -1), this rank's local top-k. ``global_lens``: [rows] int32 visible keys of
+    -1), this rank's local top-k; in ``split`` mode [rows, cand_k, 2], its local
+    top-cand_k only. ``local_scores``: [rows, >= local length] FP32, the scores
+    the candidates came from (``split``: a rank whose candidates cannot certify the
+    threshold rereads them for the fallback; unused otherwise). ``global_lens``: [rows] int32 visible keys of
     each row. ``page_table``: [>= rows, pages] int32 widened page ids, row i
     for row i. ``buffer``: the int64 symmetric buffer
     (``dcp_topk_merge_buffer_numel``), ``multicast_ptr`` its multicast address,
@@ -85,11 +91,16 @@ def dcp_topk_merge(
 
     ``split`` (KV replicated): rank q scored the 64-token pages p with
     p % num_ranks == q, and every rank writes all selected keys, not only its own.
+
+    The kernel is PDL-launched and waits before it reads anything. ``release_at_entry``: it releases its PDL
+    dependents right after that wait (the split one-stream schedule's late MLA query); a dependent must still wait
+    before it reads ``out_slots``.
     """
     num_ranks = peer_ptrs.shape[0]
-    module = _jit_dcp_topk_merge_module(num_ranks, candidates.shape[1], cand_k, split)
+    module = _jit_dcp_topk_merge_module(num_ranks, out_slots.shape[1], cand_k, split)
     module.dcp_topk_merge(
         candidates,
+        local_scores,
         buffer,
         multicast_ptr,
         peer_ptrs,
@@ -101,4 +112,5 @@ def dcp_topk_merge(
         union_scratch,
         rank,
         span,
+        int(release_at_entry),
     )

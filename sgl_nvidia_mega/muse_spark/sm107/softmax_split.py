@@ -34,7 +34,11 @@ SGLANG_READS = {
 }
 # The verify softmax this component serves (the hook repeats its temperature and layout steps)
 SGLANG_MIRRORS = {
-    "kernels/ops/speculative/dspark/dspark_accept.py:softmax_temp_flashinfer": "9a09ba5e1b5804b6",
+    # sgl-project/sglang#54331 drops an unused local.
+    "kernels/ops/speculative/dspark/dspark_accept.py:softmax_temp_flashinfer": (
+        "9a09ba5e1b5804b6",
+        "da98b29af0605bd7",
+    ),
 }
 
 

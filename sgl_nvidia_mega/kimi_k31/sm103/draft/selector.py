@@ -30,6 +30,8 @@ import torch
 from cutlass import BFloat16, Float32, Int32, Int64
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ..k3.common.host import fake, stream, to_cute
 from ..k3.common.mailbox import poll, rearm, rearm_fence
 from ..k3.common.primitives import (
@@ -511,6 +513,7 @@ class SelectorWalk:
 
 
 @cache
+@compile_factory
 def compile_selector_walk(
     rows,
     width,
@@ -543,7 +546,7 @@ def compile_selector_walk(
     walk = SelectorWalk(
         tp, num_org, multiplier, softcap, deadline_ns, export_scores, topk
     )
-    return cute.compile(walk, *args, make_fake_stream())
+    return cached_compile(walk, *args, make_fake_stream())
 
 
 class DraftSelector:

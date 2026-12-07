@@ -44,7 +44,10 @@ class PreparedSparseIndexMla(PreparedIndexMla):
                 if rows in self.fused_rows
                 else IndexProjection(weights, rows),
                 PagedSelection(self.device, rows),
-                SparseMla(self.device, self.max_seq, rows, heads=self.heads),
+                # PagedSelection's 2048 slots per row (decode is unchanged by the verify top-k plumbing)
+                SparseMla(
+                    self.device, self.max_seq, rows, heads=self.heads, top_k=2048
+                ),
             )
             for rows in self.pitches
         }

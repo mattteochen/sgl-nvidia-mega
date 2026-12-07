@@ -72,7 +72,11 @@ SGLANG_READS = {
 # recomputes them on the installed SGLang).
 SGLANG_MIRRORS = {
     # the reduction _around_reduce_and_unpool keeps before it hands the unprojected rows to the fused tail
-    "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": "84d2840940f3c49b",
+    # sgl-project/sglang#52182 adds SM90-only sliced projections (glue returns None elsewhere).
+    "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": (
+        "84d2840940f3c49b",
+        "8a39713dfb4fa56e",
+    ),
     # the boundary operands moe_tail passes (the boundary's own kwargs, built the same way)
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.jit_kernel_kwargs": "f3ddcac4283845af",
     # the all-gather boundary whose arithmetic the second kernel reproduces (its kernel source is listed in NOTICE)

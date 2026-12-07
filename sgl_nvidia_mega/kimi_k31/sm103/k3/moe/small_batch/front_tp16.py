@@ -12,6 +12,8 @@ import torch
 from cutlass import BFloat16, Float32, Int32, Uint8, Uint32, Uint64
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ...common.host import to_cute
 from ...common.primitives import (
     alloc,
@@ -147,11 +149,12 @@ class FrontPlacementProbe:
 
 
 @functools.cache
+@compile_factory
 def _compile_probe(device, cluster, length):
     output = make_fake_tensor(Int32, (length,), (1,), assumed_align=16)
     with torch.accelerator.device_index(device):
         probe = FrontPlacementProbe(cluster)
-        return cute.compile(probe, output, Uint64(20000), make_fake_stream())
+        return cached_compile(probe, output, Uint64(20000), make_fake_stream())
 
 
 def plan_designated(groups, *, engine_clusters=16, cluster_size=6):

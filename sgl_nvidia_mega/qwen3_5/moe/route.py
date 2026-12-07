@@ -66,7 +66,7 @@ SGLANG_READS = {
         "down_proj",
         "act_fn",
     ),
-    "srt/models/utils.py": (
+    "srt/layers/quantization/silu_fp4_quant_fusion.py": (
         "can_run_silu_fp4_quant_fusion",
         "silu_and_mul_fp4_quant",
     ),
@@ -123,7 +123,12 @@ SGLANG_READS = {
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward_deferred_finalize": "af4b474cbaf33493",
-    "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE._dispatch_with_pre_quant": "dcdefc28cf643081",
+    "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE._dispatch_with_pre_quant": (
+        "dcdefc28cf643081",
+        # sgl-project/sglang#51269 (a gathered MXFP8 scale, which only DeepSeek-V4.1
+        # on ROCm passes)
+        "066065864dbe2a0b",
+    ),
     "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "60b6d1e897d94ed9",
 }
 
@@ -419,7 +424,7 @@ def shared_unsupported(mlp) -> str:
 
 def shared_expert_tail(expert, gate_up: torch.Tensor) -> torch.Tensor:
     """``Qwen2MoeMLP.forward`` after its gate_up projection."""
-    from sglang.srt.models.utils import (
+    from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
         can_run_silu_fp4_quant_fusion,
         silu_and_mul_fp4_quant,
     )

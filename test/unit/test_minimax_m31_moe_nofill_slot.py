@@ -44,6 +44,7 @@ from sglang.srt.layers.moe.token_dispatcher.standard import (  # noqa: E402
     StandardDispatchOutput,
 )
 from sglang.srt.layers.moe.topk import StandardTopKOutput  # noqa: E402
+from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E402
     CompressedTensorsFusedMoEMethod,
 )
@@ -82,6 +83,13 @@ class Stream:
 
     def wait_stream(self, other):
         self.trace.add("wait_stream", self.name, other.name)
+
+    def record_event(self):
+        self.trace.add("record_event", self.name)
+        return self.name
+
+    def wait_event(self, event):
+        self.trace.add("wait_event", self.name, event)
 
 
 class Streams:
@@ -454,15 +462,19 @@ class Experts(FusedMoE):
 class Moe(MiniMaxM3MoE):
     """A MiniMaxM3MoE (no MiniMaxM3MoE.__init__): SGLang's forward over fakes."""
 
-    def __init__(self, trace, streams, *, alt=True, seed=0, **experts_kw):
+    def __init__(
+        self, trace, streams, *, alt=True, overlap=False, seed=0, **experts_kw
+    ):
         torch.nn.Module.__init__(self)
         self.trace, self.streams = trace, streams
         self.alt_stream = streams.alt if alt else None
+        self.moe_a2a_backend = MoeA2ABackend.NONE
         self.num_fused_shared_experts = 0
         self.shared_experts = Shared(trace, streams)
         self.experts = Experts(trace, streams, seed=seed, **experts_kw)
         self.topk = TopK(trace, streams)
         self.supports_deferred_finalize = True
+        self.router_quant_overlap = overlap
         g = torch.Generator().manual_seed(seed + 1)
         self.router = torch.randn(H, E, generator=g)
 
@@ -507,6 +519,8 @@ def runtime(streams, *, capturing=True, defer=True, env=None):
         for target, name, value in (
             (m3, "get_is_capture_mode", lambda: capturing),
             (m3, "is_in_breakable_cuda_graph", lambda: False),
+            (m3, "is_in_tc_piecewise_cuda_graph", lambda: False),
+            (torch.Tensor, "record_stream", lambda self, stream: None),
             (
                 m3,
                 "get_forward",
@@ -597,13 +611,13 @@ def _bound(model, quant):
 class TestMoeStep(CustomTestCase):
     """The slot's MoE step against SGLang's MiniMaxM3MoE.forward on the same pieces."""
 
-    def _run(self, *, capturing, m=8, env=None, alt=True):
+    def _run(self, *, capturing, m=8, env=None, alt=True, overlap=False):
         out = {}
         for path in ("stock", "slot"):
             trace = Trace()
             streams = Streams(trace)
             fi = FakeFlashInfer(trace, streams)
-            mlp = Moe(trace, streams, alt=alt)
+            mlp = Moe(trace, streams, alt=alt, overlap=overlap)
             quant = _quant()
             x = rows(m)
             allocations = Allocations()
@@ -670,6 +684,29 @@ class TestMoeStep(CustomTestCase):
                 ("topk", "alt"),
                 ("dispatch", "alt"),
                 ("quant_kernel", "alt"),
+                ("routed_moe", "alt"),
+                ("combine", "alt"),
+                ("leave", "alt"),
+                ("wait_stream", "main"),
+            ],
+        )
+
+    def test_capture_order_quantize_beside_the_router(self):
+        stock, slot = self._run(capturing=True, overlap=True)
+        self._check(stock, slot)
+        calls = [c[:2] for c in slot.trace]
+        self.assertEqual(
+            calls,
+            [
+                ("wait_stream", "alt"),
+                ("quant_kernel", "main"),
+                ("record_event", "main"),
+                ("shared", "main"),
+                ("enter", "alt"),
+                ("router", "alt"),
+                ("topk", "alt"),
+                ("dispatch", "alt"),
+                ("wait_event", "alt"),
                 ("routed_moe", "alt"),
                 ("combine", "alt"),
                 ("leave", "alt"),

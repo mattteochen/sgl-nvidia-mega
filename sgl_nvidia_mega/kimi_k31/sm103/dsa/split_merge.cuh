@@ -2,20 +2,27 @@
 //
 // Every rank holds the local top-k candidates of its token shard (the v2
 // candidate epilogue: fp32 score bits, global position; position -1 is empty).
-// One CTA per row:
+// One CTA per row, PDL-launched (it waits before reading anything; with
+// release_at_entry it releases its dependents right after that wait):
 //   1. pushes the rank's best kCandK candidates to every rank through NVLink
-//      multicast, and keeps its full local top-k for peers' fallback reads;
+//      multicast; not in split mode, it also keeps its full local top-k for
+//      peers' fallback reads (split mode fills that slot only on demand, below);
 //   2. polls the kNumRanks x kCandK candidates of the row;
 //   3. selects the k-th key t* among them (score descending, then position
 //      ascending: a strict total order over 64-bit keys);
 //   4. checks the certificate: a rank may hold more of the global top-k only if
 //      it sent kCandK candidates, has more keys, and all of them reach t*. Then
-//      its full local top-k replaces its candidates and t* is selected again,
+//      its full local top-k (split mode: the rescue's list) replaces its
+//      candidates and t* is selected again,
 //      which is exact because a rank holds at most k global top-k keys;
 //   5. writes this rank's keys >= t* as widened KV slots, -1 after them.
 //
 // Split mode (kSplit, KV replicated): rank q scored the 64-token pages p with
-// p % kNumRanks == q, and every rank writes ALL keys >= t* as KV slots.
+// p % kNumRanks == q, and every rank writes ALL keys >= t* as KV slots. Its
+// candidates are only the local top-kCandK (pushed as they are); the full-list
+// slot is filled on demand: a rank that fails the certificate rereads its local
+// scores and publishes its keys >= t* (its top kTopK of them if more), the rescue;
+// peers poll that slot as before.
 //
 // Exchange: every 64-bit entry carries an 8-bit epoch tag next to its payload
 // (score bits << 32 | position << 8 | tag), written with one 64-bit multimem
@@ -41,6 +48,7 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace sglang {
 
@@ -81,8 +89,8 @@ SGL_DEVICE uint64_t entry_key(uint64_t e) {
 }
 
 // A visitor over a per-thread key array, in the form select_kth takes.
-template <int kN>
-SGL_DEVICE auto visit_keys(const uint64_t (&keys)[kN]) {
+template <class K, int kN>
+SGL_DEVICE auto visit_keys(const K (&keys)[kN]) {
   return [&keys](auto f) {
 #pragma unroll
     for (int i = 0; i < kN; ++i)
@@ -189,6 +197,61 @@ SGL_DEVICE uint64_t select_kth(Visit visit, int rem, Smem& s) {
   return prefix;
 }
 
+// The rem-th largest of the keys visited, as a threshold: radix rounds over keys of type K (the 32-bit ordered score
+// of the candidates' keys), returning the chosen bin's floor (prefix << shift) once that bin is exactly the remaining
+// quota. Every key at or above the floor is selected, the same set as with the bin's smallest key, without a min
+// pass. exact = false when the rounds run out first (equal keys straddle the quota): the caller then selects on the
+// full keys.
+template <class K, class Visit>
+SGL_DEVICE uint64_t select_kth_floor(Visit visit, int rem, Smem& s, bool& exact) {
+  constexpr int kTop = static_cast<int>(sizeof(K)) * 8 - 8;
+  exact = true;
+  if (rem < 1) return 0;
+  const int tid = threadIdx.x, warp = tid / 32;
+  const uint32_t lane = device::get_lane_id();
+  for (int i = tid; i < 256; i += blockDim.x) {
+    s.hist[0][i] = 0;
+    s.hist[1][i] = 0;
+  }
+  __syncthreads();
+  K prefix = 0;
+  int b = 0;
+  for (int shift = kTop; shift >= 0; shift -= 8, b ^= 1) {
+    int* h = s.hist[b];
+    visit([&](K k) {
+      if (k && (shift == kTop || (k >> (shift + 8)) == prefix)) atomicAdd(&h[(k >> shift) & 255], 1);
+    });
+    for (int i = tid; i < 256; i += blockDim.x)
+      s.hist[b ^ 1][i] = 0;
+    __syncthreads();
+    if (warp == 0) {
+      int c[8], tot = 0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        c[i] = h[255 - (lane * 8 + i)];
+        tot += c[i];
+      }
+      int run = device::warp::inclusive_sum(tot, lane) - tot;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int excl = run;
+        run += c[i];
+        if (run >= rem && excl < rem) {
+          s.digit = 255 - (lane * 8 + i);
+          s.above = excl;
+          s.cnt = c[i];
+        }
+      }
+    }
+    __syncthreads();
+    rem -= s.above;
+    prefix = static_cast<K>((prefix << 8) | static_cast<K>(s.digit));
+    if (s.cnt == rem) return static_cast<uint64_t>(prefix) << shift;
+  }
+  exact = false;
+  return prefix;
+}
+
 // sel[i] = keys[i] is at least t; nothing is selected when t is 0
 template <int kN>
 SGL_DEVICE void select_at_least(const uint64_t (&keys)[kN], uint64_t t, bool (&sel)[kN]) {
@@ -213,7 +276,9 @@ SGL_DEVICE void poll_tagged(const uint64_t* src, int step, uint64_t tag, uint64_
 }
 
 struct Params {
-  const int2* __restrict__ candidates;    // [rows, kTopK] (score bits, global position)
+  const int2* __restrict__ candidates;    // [rows, kTopK] (split: [rows, kCandK]) (score bits, global position)
+  const float* __restrict__ scores;       // split: [rows, >= local length] this rank's local scores (rescue)
+  int64_t score_stride;
   uint64_t* __restrict__ buffer;          // this rank's symmetric buffer
   uint64_t* mc_buffer;                    // its multicast address
   const int64_t* __restrict__ peer_ptrs;  // [kNumRanks] symmetric buffer of each rank
@@ -227,6 +292,7 @@ struct Params {
   int32_t rank;
   int32_t span;  // page_size * kNumRanks
   int32_t max_rows;
+  int32_t release_at_entry;  // 1: release the PDL dependents right after the wait (the split one-stream schedule)
 };
 
 // Fallback of a row whose certificate failed for the ranks in `fail`: the
@@ -289,8 +355,53 @@ SGL_DEVICE int local_len(int L, int q) {
   }
 }
 
+// Split rescue, run by a rank whose certificate failed: its local keys >= t
+// (the candidates' threshold; any of its global top-k keys reaches it, since the
+// exact threshold is at least t), at most kTopK of them (its top kTopK if more:
+// a rank holds at most kTopK global top-k keys), tagged into its full-list slot,
+// (0, -1) after them. Local position l is global ((l >> 6) * kNumRanks + rank) << 6
+// | (l & 63), the 64-token page striding.
+template <int kNumRanks, int kTopK>
+SGL_DEVICE void rescue(const Params& p, int row, int L, int64_t full_off, uint64_t tag, uint64_t t, Smem& s) {
+  constexpr int kThreads = 32 * kNumRanks;
+  const int n_local = local_len<kNumRanks, true>(L, p.rank);
+  const float* const sc = p.scores + static_cast<int64_t>(row) * p.score_stride;
+  const auto pos_of = [&](int l) { return (((l >> 6) * kNumRanks + p.rank) << 6) | (l & 63); };
+  const auto key_of = [&](int l) { return make_topk_key(__float_as_int(sc[l]), pos_of(l)); };
+  const auto visit = [&](auto f) {
+    for (int l = threadIdx.x; l < n_local; l += kThreads)
+      f(key_of(l));
+  };
+  int above = 0, n;
+  visit([&](uint64_t k) { above += k >= t; });
+  block_exclusive_sum<kNumRanks>(above, n, s);
+  const uint64_t floor_key = n > kTopK ? select_kth(visit, kTopK, s) : t;
+  int mine = 0, total;
+  visit([&](uint64_t k) { mine += k >= floor_key; });
+  int at = block_exclusive_sum<kNumRanks>(mine, total, s);
+  for (int l = threadIdx.x; l < n_local; l += kThreads) {
+    const float v = sc[l];
+    if (make_topk_key(__float_as_int(v), pos_of(l)) >= floor_key)
+      device::ptx::store_relaxed_sys(p.buffer + full_off + at++, pack_entry(__float_as_int(v), pos_of(l), tag));
+  }
+  for (int e = total + static_cast<int>(threadIdx.x); e < kTopK; e += kThreads)
+    device::ptx::store_relaxed_sys(p.buffer + full_off + e, pack_entry(0, -1, tag));
+  __syncthreads();
+}
+
 // Buffer layout (uint64_t entries): [2 parities][max_rows][kNumRanks * kCandK + kTopK],
 // the candidate block of every rank, then this rank's full local top-k.
+// This rank's full local top-k as the DCP merge holds it per thread (not split mode: there the candidates are only
+// pushed and the rescue reads the local scores).
+template <int kPerThread>
+struct OwnKeys {
+  int2 v[kPerThread];
+  uint64_t key[kPerThread];
+  bool sel[kPerThread];
+  int slot[kPerThread];
+};
+struct NoOwnKeys {};
+
 template <int kNumRanks, int kTopK, int kCandK, bool kSplit>
 __global__ void __launch_bounds__(32 * kNumRanks) merge_kernel(const __grid_constant__ Params p) {
   static_assert(kNumRanks == 8 || kNumRanks == 16, "one warp per rank: 8 or 16 ranks");
@@ -298,45 +409,68 @@ __global__ void __launch_bounds__(32 * kNumRanks) merge_kernel(const __grid_cons
   static_assert(kCandK % 32 == 0 && kTopK % kThreads == 0 && kCandK <= kTopK);
   constexpr int kPerThread = kTopK / kThreads;  // local top-k entries per thread
   constexpr int kPerLane = kCandK / 32;         // candidates per lane
-  constexpr int64_t kSlot = static_cast<int64_t>(kNumRanks) * kCandK + kTopK;
+  // split: [entries kNumRanks x kCandK][their slots kNumRanks x kCandK][rescue kTopK]; else [entries][full kTopK]
+  constexpr int64_t kSlot = static_cast<int64_t>(kNumRanks) * kCandK * (kSplit ? 2 : 1) + kTopK;
   __shared__ Smem s;
 
+  // PDL-launched: everything below reads what the stream wrote before (candidates, local scores, this row's call
+  // counter from the previous call), so wait first. Releasing the dependents here is safe for a dependent that
+  // waits before it reads this merge's output (the late MLA query, then the sparse core behind it).
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  if (p.release_at_entry) asm volatile("griddepcontrol.launch_dependents;" :::);
   const int row = blockIdx.x, tid = threadIdx.x, warp = tid / 32;
   const int64_t c = p.counters[row];
   const uint64_t tag = static_cast<uint64_t>(c % 255) + 1;
   const int64_t base = ((c & 1) * p.max_rows + row) * kSlot;
-  const int64_t full_off = base + static_cast<int64_t>(kNumRanks) * kCandK;
+  [[maybe_unused]] const int64_t slot_off = base + static_cast<int64_t>(kNumRanks) * kCandK;
+  const int64_t full_off = base + static_cast<int64_t>(kNumRanks) * kCandK * (kSplit ? 2 : 1);
 
-  // ---- this rank's local top-k, kept tagged for peers' fallback reads ----
-  int2 v[kPerThread];
-  uint64_t own[kPerThread];
-  int n_valid = 0, n_own;
-#pragma unroll
-  for (int i = 0; i < kPerThread; ++i) {
-    v[i] = p.candidates[static_cast<int64_t>(row) * kTopK + tid + i * kThreads];
-    own[i] = make_topk_key(v[i].x, v[i].y);
-    n_valid += own[i] != 0;
-    device::ptx::store_relaxed_sys(p.buffer + full_off + tid + i * kThreads, pack_entry(v[i].x, v[i].y, tag));
-  }
-  block_exclusive_sum<kNumRanks>(n_valid, n_own, s);
+  [[maybe_unused]] std::conditional_t<kSplit, NoOwnKeys, OwnKeys<kPerThread>> own;  // unused in split mode
+  if constexpr (kSplit) {
+    // ---- the local top-kCandK, pushed as they are (the rescue fills the full slot) ----
+    static_assert(kCandK <= kThreads, "one candidate per thread");
+    if (tid < kCandK) {
+      const int2 e = p.candidates[static_cast<int64_t>(row) * kCandK + tid];
+      device::ptx::multimem_store_relaxed(
+          p.mc_buffer + base + static_cast<int64_t>(p.rank) * kCandK + tid, pack_entry(e.x, e.y, tag));
+      // its widened slot, translated here (384 gathers per rank, in parallel over the ranks, instead of ~2048
+      // scattered gathers on one SM at every rank's output) and pushed after the entry: the peers poll it only at
+      // their output, after the threshold select
+      const int sl = e.y >= 0 ? p.page_table[row * p.page_table_stride + e.y / p.span] * p.span + e.y % p.span : -1;
+      device::ptx::multimem_store_relaxed(
+          p.mc_buffer + slot_off + static_cast<int64_t>(p.rank) * kCandK + tid,
+          (static_cast<uint64_t>(static_cast<uint32_t>(sl)) << 8) | tag);
+    }
+  } else {
+    auto& v = own.v;
+    auto& slot = own.slot;
+    // ---- this rank's local top-k, kept tagged for peers' fallback reads ----
+    int n_valid = 0, n_own;
+  #pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+      v[i] = p.candidates[static_cast<int64_t>(row) * kTopK + tid + i * kThreads];
+      own.key[i] = make_topk_key(v[i].x, v[i].y);
+      n_valid += own.key[i] != 0;
+      device::ptx::store_relaxed_sys(p.buffer + full_off + tid + i * kThreads, pack_entry(v[i].x, v[i].y, tag));
+    }
+    block_exclusive_sum<kNumRanks>(n_valid, n_own, s);
 
-  // ---- push the best kCandK to every rank ----
-  bool sel[kPerThread];
-  select_at_least(own, select_kth(visit_keys(own), min(n_own, kCandK), s), sel);
-  uint64_t* const dst = p.mc_buffer + base + static_cast<int64_t>(p.rank) * kCandK;
-  compact<kCandK, kThreads>(
-      sel,
-      [&](int e, int i) { device::ptx::multimem_store_relaxed(dst + e, pack_entry(v[i].x, v[i].y, tag)); },
-      [&](int e) { device::ptx::multimem_store_relaxed(dst + e, pack_entry(0, -1, tag)); },
-      s);
+    // ---- push the best kCandK to every rank ----
+    select_at_least(own.key, select_kth(visit_keys(own.key), min(n_own, kCandK), s), own.sel);
+    uint64_t* const dst = p.mc_buffer + base + static_cast<int64_t>(p.rank) * kCandK;
+    compact<kCandK, kThreads>(
+        own.sel,
+        [&](int e, int i) { device::ptx::multimem_store_relaxed(dst + e, pack_entry(v[i].x, v[i].y, tag)); },
+        [&](int e) { device::ptx::multimem_store_relaxed(dst + e, pack_entry(0, -1, tag)); },
+        s);
 
-  // widened slots of the own keys while the pushes travel
-  int slot[kPerThread];
-#pragma unroll
-  for (int i = 0; i < kPerThread; ++i) {
-    const int pos = v[i].y;
-    const int page = pos >= 0 ? p.page_table[row * p.page_table_stride + pos / p.span] : 0;
-    slot[i] = pos >= 0 ? page * p.span + pos % p.span : -1;
+    // widened slots of the own keys while the pushes travel
+  #pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+      const int pos = v[i].y;
+      const int page = pos >= 0 ? p.page_table[row * p.page_table_stride + pos / p.span] : 0;
+      slot[i] = pos >= 0 ? page * p.span + pos % p.span : -1;
+    }
   }
 
   // ---- threshold over the kNumRanks x kCandK candidates ----
@@ -355,7 +489,15 @@ __global__ void __launch_bounds__(32 * kNumRanks) merge_kernel(const __grid_cons
   for (int q = 0; q < kNumRanks; ++q)
     n_cand += s.sent[q];
   const int want = min(n_cand, kTopK);
-  uint64_t t = select_kth(visit_keys(cand), want, s);
+  // the threshold from the 32-bit ordered scores (half the work per key of the 64-bit keys); equal
+  // scores straddling the quota take the 64-bit keys
+  uint32_t score_key[kPerLane];
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i)
+    score_key[i] = static_cast<uint32_t>(cand[i] >> 32);
+  bool exact;
+  uint64_t t = select_kth_floor<uint32_t>(visit_keys(score_key), want, s, exact) << 32;
+  if (!exact) t = select_kth(visit_keys(cand), want, s);
   int kept = 0;
 #pragma unroll
   for (int i = 0; i < kPerLane; ++i)
@@ -371,7 +513,12 @@ __global__ void __launch_bounds__(32 * kNumRanks) merge_kernel(const __grid_cons
     if (want > 0 && s.kept[q] == s.sent[q] && local_len<kNumRanks, kSplit>(L, q) > s.sent[q]) fail |= 1u << q;
   }
   if (tid == 0) p.fallback[row] = fail != 0;
-  if (fail) t = fallback_kth<kNumRanks, kTopK, kCandK>(p, row, fail, full_off, tag, cand, s);
+  if (fail) {
+    if constexpr (kSplit) {
+      if (fail >> p.rank & 1) rescue<kNumRanks, kTopK>(p, row, L, full_off, tag, t, s);
+    }
+    t = fallback_kth<kNumRanks, kTopK, kCandK>(p, row, fail, full_off, tag, cand, s);
+  }
 
   int32_t* const out = p.out + static_cast<int64_t>(row) * kTopK;
   const auto pad = [&](int e) { out[e] = -1; };
@@ -383,11 +530,15 @@ __global__ void __launch_bounds__(32 * kNumRanks) merge_kernel(const __grid_cons
       return p.page_table[row * p.page_table_stride + pos / p.span] * p.span + pos % p.span;
     };
     if (!fail) {
+      // every candidate's slot came with it from its own rank: coalesced, no gather here
+      uint64_t sw[kPerLane];
+      poll_tagged<kPerLane>(p.buffer + slot_off + warp * kCandK + device::get_lane_id(), 32, tag, sw);
       bool csel[kPerLane];
 #pragma unroll
       for (int i = 0; i < kPerLane; ++i)
         csel[i] = cand[i] != 0 && cand[i] >= t;
-      compact<kTopK, kThreads>(csel, [&](int e, int i) { out[e] = to_slot(cand[i]); }, pad, s);
+      compact<kTopK, kThreads>(
+          csel, [&](int e, int i) { out[e] = static_cast<int>(static_cast<uint32_t>(sw[i] >> 8)); }, pad, s);
     } else {
       // at most 64 union keys per thread: the selection fits one 64-bit mask
       constexpr int kUnion = kNumRanks * kTopK / kThreads;
@@ -408,8 +559,8 @@ __global__ void __launch_bounds__(32 * kNumRanks) merge_kernel(const __grid_cons
     }
   } else {
     // ---- this rank's keys >= t*, compacted ----
-    select_at_least(own, t, sel);
-    compact<kTopK, kThreads>(sel, [&](int e, int i) { out[e] = slot[i]; }, pad, s);
+    select_at_least(own.key, t, own.sel);
+    compact<kTopK, kThreads>(own.sel, [&](int e, int i) { out[e] = own.slot[i]; }, pad, s);
   }
   __syncthreads();
   if (tid == 0) p.counters[row] = c + 1;
@@ -428,6 +579,7 @@ struct DcpTopKMergeKernel {
    */
   static void
   run(tvm::ffi::TensorView candidates,
+      tvm::ffi::TensorView scores,
       tvm::ffi::TensorView buffer,
       int64_t mc_buffer,
       tvm::ffi::TensorView peer_ptrs,
@@ -438,14 +590,16 @@ struct DcpTopKMergeKernel {
       tvm::ffi::TensorView out_fallback,
       tvm::ffi::TensorView union_scratch,
       int64_t rank,
-      int64_t span) {
+      int64_t span,
+      int64_t release_at_entry) {
     using namespace host;
 
     auto R = SymbolicSize{"rows"};
     auto M = SymbolicSize{"max_rows"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLCUDA>();
-    TensorMatcher({R, kTopK, 2}).with_dtype<int32_t>().with_device(device_).verify(candidates);
+    TensorMatcher({R, kSplit ? kCandK : kTopK, 2}).with_dtype<int32_t>().with_device(device_).verify(candidates);
+    TensorMatcher({R, -1}).with_strides({-1, 1}).with_dtype<float>().with_device(device_).verify(scores);
     TensorMatcher({-1}).with_dtype<int64_t>().with_device(device_).verify(buffer);
     TensorMatcher({kNumRanks}).with_dtype<int64_t>().with_device(device_).verify(peer_ptrs);
     TensorMatcher({M}).with_dtype<int64_t>().with_device(device_).verify(counters);
@@ -460,7 +614,7 @@ struct DcpTopKMergeKernel {
     RuntimeCheck(rows <= max_rows, "dcp_topk_merge: rows ", rows, " > max_rows ", max_rows);
     RuntimeCheck(
         page_table.size(0) >= rows, "dcp_topk_merge: page_table has ", page_table.size(0), " rows < rows ", rows);
-    const int64_t need = 2LL * max_rows * (kNumRanks * kCandK + kTopK);
+    const int64_t need = 2LL * max_rows * (kNumRanks * kCandK * (kSplit ? 2 : 1) + kTopK);
     RuntimeCheck(buffer.size(0) >= need, "dcp_topk_merge: buffer numel ", buffer.size(0), " < ", need);
     // an entry carries the position in 24 bits, all ones meaning empty
     const int64_t max_pos = page_table.size(1) * span;
@@ -469,6 +623,8 @@ struct DcpTopKMergeKernel {
 
     const auto params = dcp_topk_merge::Params{
         .candidates = static_cast<const int2*>(candidates.data_ptr()),
+        .scores = static_cast<const float*>(scores.data_ptr()),
+        .score_stride = scores.stride(0),
         .buffer = static_cast<uint64_t*>(buffer.data_ptr()),
         .mc_buffer = reinterpret_cast<uint64_t*>(mc_buffer),
         .peer_ptrs = static_cast<const int64_t*>(peer_ptrs.data_ptr()),
@@ -482,8 +638,10 @@ struct DcpTopKMergeKernel {
         .rank = static_cast<int32_t>(rank),
         .span = static_cast<int32_t>(span),
         .max_rows = max_rows,
+        .release_at_entry = static_cast<int32_t>(release_at_entry != 0),
     };
-    LaunchKernel(rows, static_cast<int>(32 * kNumRanks), device_.unwrap())(kernel, params);
+    LaunchKernel(rows, static_cast<int>(32 * kNumRanks), device_.unwrap())
+        .config({.use_pdl = true})(kernel, params);
   }
 };
 

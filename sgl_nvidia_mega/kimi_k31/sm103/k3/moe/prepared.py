@@ -78,6 +78,14 @@ class PreparedMoE:
                 "NVIDIA megakernel: shared expert order %s (%s), experts grids %s",
                 self.order, SHARED_ORDER, grids,
             )  # fmt: skip
+        # Beside the experts ("side"), the down GEMM's whole-SM CTAs get the SMs the experts
+        # grid leaves; in the other orders it runs without the experts beside it.
+        free = (
+            {b: self.sms - experts.grid_for(b) for b in state.batches}
+            if self.order == "side"
+            else None
+        )
+        front.prepare_push(tail, free)
         for b in state.batches:
             _, expanded, buffers = state.views[b]
             publish, planned = tail.publish.get(b, ()), front.planned(b)

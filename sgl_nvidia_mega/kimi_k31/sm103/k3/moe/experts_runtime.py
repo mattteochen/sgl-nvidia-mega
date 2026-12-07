@@ -10,9 +10,10 @@ import logging
 
 import cuda.bindings.driver as cuda
 import cutlass as c
-import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ..common.host import check_residency, fake, stream, tensor_maps, to_cute
 from ..common.policy import batch_table
@@ -67,6 +68,7 @@ def stealing(batch):
 
 
 @functools.cache
+@compile_factory
 def compile_experts(
     tp, experts, batch, grid, device, publish=False, *knobs, activation_floor=None
 ):
@@ -100,10 +102,11 @@ def compile_experts(
     tensors = (x, ids, maps, *scales, flat(moe.workspace_bytes), out)
     scalars = (c.Int32(batch), *map(c.Float32, (4, 25, 0)), *box)
     with torch.accelerator.device_index(device):
-        return cute.compile(moe, *tensors, *scalars, make_fake_stream())
+        return cached_compile(moe, *tensors, *scalars, make_fake_stream())
 
 
 @functools.cache
+@compile_factory
 def compile_group(tp, experts, batch, grid, device, early=False):
     """The pregrouped experts' unit-table kernel: (ids, workspace, batch); ``early``:
     it releases the experts at entry."""
@@ -112,10 +115,11 @@ def compile_group(tp, experts, batch, grid, device, early=False):
     flat = lambda n, dtype=c.Uint8: fake((n,), (1,), dtype, 16)
     args = (flat(batch * 16, c.Int32), flat(kernel.workspace_bytes), c.Int32(batch))
     with torch.accelerator.device_index(device):
-        return cute.compile(kernel, *args, make_fake_stream())
+        return cached_compile(kernel, *args, make_fake_stream())
 
 
 @functools.cache
+@compile_factory
 def compile_plan(batch, device, fp32=False):
     """Plan writer for callers without the routing kernel's copy role in front."""
     dtype = c.Float32 if fp32 else c.BFloat16
@@ -125,7 +129,7 @@ def compile_plan(batch, device, fp32=False):
         make_fake_stream(),
     )
     with torch.accelerator.device_index(device):
-        return cute.compile(ExpertsPlanKernel(batch), *args)
+        return cached_compile(ExpertsPlanKernel(batch), *args)
 
 
 def scratch(tp, device):

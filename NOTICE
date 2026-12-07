@@ -116,7 +116,26 @@ and NOTICE are kept in components/include/LICENSE.flashinfer and NOTICE.flashinf
 license texts that FlashInfer's NOTICE refers to (CUTLASS, FlashAttention-3, fmt, spdlog) are kept
 unchanged in components/include/licenses/, copied from FlashInfer v0.7.1.
 
+Portions are copied from TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM): the Rubin
+(sm_107) decode megakernel of Muse Spark Open and its host code at commit
+ab93b785a476f01d2f1e1907c930780fc6d7832e (Apache License 2.0, Copyright (c) 2011-2026 NVIDIA
+CORPORATION & AFFILIATES), ported to GB300 (sm_103) in
+sgl_nvidia_mega/muse_spark/sm103/trtllm_ab93b78/ with a "Modified by NVIDIA" header on each
+changed file; muse_spark/sm103/README.md says what changed. TensorRT-LLM's license, with the
+third-party notices it carries, is kept in muse_spark/sm103/trtllm_ab93b78/LICENSE.tensorrt_llm.
+
 Portions are adapted from SGLang (https://github.com/sgl-project/sglang): the
 exact DCP top-k merge in sgl_nvidia_mega/kimi_k31/sm103/dsa/split_merge.cuh follows
 SGLang's python/sglang/kernels/jit/csrc/dsa/dcp_topk_merge.cuh (Apache License 2.0,
 Copyright SGLang Team), with a signed-zero tie rule.
+
+Portions are adapted from vLLM (https://github.com/vllm-project/vllm) at f4c96184: the
+Kimi K3.1 published MoE tail (WaveMoeTailExact in
+sgl_nvidia_mega/kimi_k31/sm103/k3/moe/tail.py) follows vLLM's
+vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail.py, and the split-K shared
+down GEMM that peer-stores its rows into the tail's mailboxes (SplitKPushGemm in
+sgl_nvidia_mega/kimi_k31/sm103/k3/gemm/splitk.py, built by compile_push_projection in
+sgl_nvidia_mega/kimi_k31/sm103/k3/gemm/projection.py) follows its cutedsl/gemm/splitk.py
+(Apache License 2.0, Copyright contributors to the vLLM project), with the layout derived
+from the shard, fail-stop poll deadlines and fenced mailbox re-arms. Each adapted file names
+its origin in its header.

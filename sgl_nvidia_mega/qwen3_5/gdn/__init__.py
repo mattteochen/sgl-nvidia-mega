@@ -56,7 +56,11 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": "604e1c2afbed13db",
+    # sgl-project/sglang#55051 moves an XPU-only kernel check into the model's resolution.
+    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": (
+        "604e1c2afbed13db",
+        "a26759d5c3c50dc3",
+    ),
 }
 
 

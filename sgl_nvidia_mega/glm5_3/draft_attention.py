@@ -113,6 +113,8 @@ SGLANG_MIRRORS = {
         # #40328 (the KV store through KVWriteLoc.for_layer: the batch loc for self-
         # attention, as the step stores) and #48414 (FlashMLA Q padding, DCP partials)
         "57de1662b8b623f2",
+        # sgl-project/sglang#47309 (an asm_q8 flag for the ROCm aiter sparse MLA)
+        "43117a356fe7395e",
     ),
 }
 

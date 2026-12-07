@@ -40,11 +40,14 @@ SGLANG_READS = {
         "server_args",
         "EagleDraftWorker",
         "_draft_extend_for_decode",
+        "forward_batch_generation(pp_proxy_tensors)",
+        "target_worker",
     ),
+    "srt/managers/tp_worker.py": ("sampling_barrier",),
     "srt/speculative/eagle_utils.py": ("_tree_accept",),
     "srt/speculative/spec_utils.py": ("generate_simulated_accept_index",),
-    "srt/sampling/grammar_mask.py": ("build_grammar_vocab_mask",),
-    "srt/speculative/host_verify_tree.py|srt/speculative/spec_utils.py": (
+    "srt/sampling/grammar_mask.py": ("build_verify_grammar_mask",),
+    "srt/sampling/host_verify_tree.py": (
         "HostVerifyTree",
         "from_device",
     ),
@@ -154,17 +157,19 @@ def after_init_cuda_graphs(result, self, *args, **kwargs):
 
 
 def around_forward_batch_generation(
-    original, self, batch, on_publish=None, grammar_barrier=None, pp_proxy_tensors=None
+    original, self, batch, on_publish=None, pp_proxy_tensors=None
 ):
     runner = getattr(self, "step_cuda_graph_runner", None)
     if runner is not None and not (
         batch.forward_mode.is_extend() or batch.is_extend_in_batch
     ):
         self.activate_step_by_batch(batch.seq_lens.shape[0])
-        out = runner.try_replay(batch, on_publish, grammar_barrier, pp_proxy_tensors)
+        out = runner.try_replay(
+            batch, on_publish, self.target_worker.sampling_barrier, pp_proxy_tensors
+        )
         if out is not None:
             return out
-    return original(self, batch, on_publish, grammar_barrier, pp_proxy_tensors)
+    return original(self, batch, on_publish, pp_proxy_tensors)
 
 
 def after_add_speculative(result, self, state, *args, **kwargs):
@@ -373,12 +378,12 @@ def hooks():
                 around_override("spec_simulated_accept_index"),
             ),
             (
-                "sglang.srt.speculative.host_verify_tree.HostVerifyTree.from_device",
+                "sglang.srt.sampling.host_verify_tree.HostVerifyTree.from_device",
                 "AROUND",
                 around_override("spec_grammar_tree_from_device"),
             ),
             (
-                "sglang.srt.sampling.grammar_mask.build_grammar_vocab_mask",
+                "sglang.srt.sampling.grammar_mask.build_verify_grammar_mask",
                 "AROUND",
                 around_override("spec_grammar_vocab_mask"),
             ),

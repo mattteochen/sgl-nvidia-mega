@@ -144,6 +144,12 @@ def test_tp8_with_ep2_over_two_trays_is_accepted():
     assert {Feature.MULTI_NODE_TP, Feature.EXPERT_PARALLEL} <= spec.SPEC.features
 
 
+def test_pd_disaggregation_is_accepted():
+    assert Feature.PD_DISAGGREGATION in spec.SPEC.features
+    assert _refusal(disaggregation_mode="decode") == ""
+    assert _refusal(disaggregation_mode="decode", **TP8_EP2) == ""
+
+
 @pytest.mark.parametrize(
     "kw, want",
     [

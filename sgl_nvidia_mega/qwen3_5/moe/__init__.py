@@ -74,7 +74,11 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward": "80c4b54b62df6e29",
+    # sgl-project/sglang#55052 reads the a2a backend resolved for the model, the same one on the target.
+    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward": (
+        "80c4b54b62df6e29",
+        "c5771a8dc2275b07",
+    ),
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward_normal_dual_stream": "afae959064cc8cd7",
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_router_experts": "251e3d343aec92fe",
 }

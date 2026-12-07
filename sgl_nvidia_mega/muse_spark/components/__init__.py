@@ -16,11 +16,12 @@ has moved, a model that does not match -- reports why and leaves SGLang stock.
 It never half-engages: that is the difference between a run that is slower and
 a run whose numbers cannot be trusted.
 
-The components come in two sets, by the GPU architecture they are built for
-(``spec.COMPONENT_ISAS``): this package holds the GB300 set, and
-``muse_spark/sm107`` holds the Rubin set (``SM107``), whose code the loader
-imports from there. The loader reads the device's architecture once, through
-NVML, and registers the Rubin set only on an architecture that set is built for.
+The components come in sets, by the GPU architecture they are built for
+(``spec.COMPONENT_ISAS``): this package holds the GB300 set, ``muse_spark/sm107``
+holds the Rubin set (``SM107``) and ``muse_spark/sm103`` the components built for
+GB300 only (``SM103``); the loader imports each architecture set's code from its
+folder. The loader reads the device's architecture once, through NVML, and
+registers an architecture set only on an architecture that set is built for.
 """
 
 from __future__ import annotations
@@ -70,6 +71,7 @@ COMPONENTS = (
     "final_norm",
     "draft_kv_append",
     "input_norm",
+    "verify_mk",  # own hook target (install_megakernel); wraps layer instances, outside every class-level hook
     "verify_attn",
     "kv4_dec",  # after verify_attn: its hook wraps verify_attn's
     "moe_ld",  # before moe_tail: wraps the experts' forward and the routed-MoE call
@@ -150,6 +152,17 @@ SM107 = frozenset(
 )
 SM107_PACKAGE = "sgl_nvidia_mega.muse_spark.sm107"
 
+# The GB300-only set: components whose code lives in muse_spark/sm103, built for the architectures spec.COMPONENT_ISAS
+# lists for it. verify_mk runs TensorRT-LLM's decode megakernel built for sm_103a there.
+SM103 = frozenset({"verify_mk"})
+SM103_PACKAGE = "sgl_nvidia_mega.muse_spark.sm103"
+
+# spec.COMPONENT_ISAS key -> (members, package, name in the loader's reports)
+ARCH_SETS = {
+    "sm107": (SM107, SM107_PACKAGE, "Rubin"),
+    "sm103": (SM103, SM103_PACKAGE, "sm103"),
+}
+
 _registered: dict[str, bool] | None = None
 
 
@@ -178,16 +191,24 @@ def _capability() -> tuple[int, int] | None:
         return None
 
 
-def _sm107_refusal() -> str | None:
-    """Why the Rubin set must not register on this node (None: it may). Read once per process, and only when some
-    component setting is present."""
+def _set_refusal(key: str) -> str | None:
+    """Why architecture set ``key`` (``ARCH_SETS``) must not register on this node (None: it may). Read once per
+    process, and only when some component setting is present."""
     from sgl_nvidia_mega.muse_spark.spec import COMPONENT_ISAS
 
     cc = _capability()
     isa = f"sm_{cc[0]}{cc[1]}" if cc else None
-    if isa in COMPONENT_ISAS["sm107"]:
+    if isa in COMPONENT_ISAS[key]:
         return None
-    return f"the Rubin set is built for {sorted(COMPONENT_ISAS['sm107'])}; this device is {isa or 'unknown (no NVML)'}"
+    return (
+        f"the {ARCH_SETS[key][2]} set is built for {sorted(COMPONENT_ISAS[key])}; "
+        f"this device is {isa or 'unknown (no NVML)'}"
+    )
+
+
+def _sm107_refusal() -> str | None:
+    """Why the Rubin set must not register on this node (None: it may)."""
+    return _set_refusal("sm107")
 
 
 def _engage_warp_redux_volatile() -> bool:
@@ -286,22 +307,28 @@ def register_all() -> dict[str, bool]:
             bed.report("warp_redux_volatile", _state["engaged"])
     from sgl_nvidia_mega.muse_spark.components import bed
 
-    # The Rubin set registers only on an architecture it is built for; without any component setting nothing can
-    # engage, so its modules are not imported then either.
-    sm107_off = "no component enabled"
+    # An architecture set registers only on an architecture it is built for; without any component setting nothing
+    # can engage, so its modules are not imported then either.
+    off = dict.fromkeys(ARCH_SETS, "no component enabled")
     if _settings_present():
-        try:
-            sm107_off = _sm107_refusal()
-        except Exception as e:  # noqa: BLE001 - the Rubin set stays off; the GB300 set registers as before
-            sm107_off = f"architecture check failed: {type(e).__name__}: {e}"
-        if sm107_off is not None:
-            bed.report("sm107", False, reason=sm107_off)
+        for key in ARCH_SETS:
+            try:
+                off[key] = _set_refusal(key)
+            except Exception as e:  # noqa: BLE001 - this set stays off; the GB300 set registers as before
+                off[key] = f"architecture check failed: {type(e).__name__}: {e}"
+            if off[key] is not None:
+                bed.report(key, False, reason=off[key])
     _registered = {}
     for name in COMPONENTS:
-        if name in SM107 and sm107_off is not None:
+        # a name with one copy per architecture (verify_mk) comes from the set this node admits
+        keys = [k for k, (members, _, _) in ARCH_SETS.items() if name in members]
+        key = next((k for k in keys if off[k] is None), keys[0] if keys else None)
+        if key is not None and off[key] is not None:
             _registered[name] = False
             continue
-        module = f"{SM107_PACKAGE}.{name}" if name in SM107 else f"{__name__}.{name}"
+        module = (
+            f"{ARCH_SETS[key][1]}.{name}" if key is not None else f"{__name__}.{name}"
+        )
         try:
             mod = importlib.import_module(module)
             ok = bool(getattr(mod, ENTRY.get(name, "register"))())

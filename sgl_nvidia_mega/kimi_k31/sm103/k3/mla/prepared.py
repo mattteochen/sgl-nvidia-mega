@@ -11,9 +11,10 @@ per request (rows grouped by request, causal among them)."""
 from functools import cache
 
 import cutlass
-import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ..common.host import fake, layout, prepare_shared_carveout, stream, to_cute
 from .dcp import (
@@ -31,6 +32,47 @@ _FLASHINFER: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]] =
 
 
 @cache
+@compile_factory
+def compile_query(
+    batch,
+    heads,
+    pitch,
+    specs,
+    device,
+    dcp=0,
+    query_type=MlaQuery,
+    query_specs=(),
+    late_wait=False,
+):
+    """The CuTe MlaQuery of one batch of rows (``late_wait``: see MlaQuery)."""
+    qnorm, kvnorm, qb, uk, uv, qinv, kinv, kv = (
+        fake(shape, stride, dtype, 4 if dtype == torch.float32 else 16)
+        for shape, stride, dtype in specs
+    )
+    query = fake((batch, heads, 576), (heads * 576, 576, 1), torch.uint8)
+    projected = fake((batch, 2112), (pitch, 1))
+    slots = fake((batch,), (1,), torch.int64, 8)
+    f32, s = cutlass.Float32, make_fake_stream()
+    cp_async = heads == 12 and batch == 1
+    options = dict(late_wait=True) if late_wait else {}
+    mla_query = query_type(heads, batch, q_b_cp_async=cp_async, dcp=dcp, **options)
+    q_args: tuple = (projected, qnorm, kvnorm, qb, uk, kv, slots, qinv, kinv)
+    q_args += (f32(1e-6), query)
+    if dcp:  # this parity's q mailbox, its multicast address, rank
+        mailbox = fake((64, dcp * heads, 576), None, torch.uint8)
+        q_args += (mailbox, cutlass.Int64(0), cutlass.Int32(0))
+    q_args += tuple(
+        fake(shape, stride, dtype, 4) for shape, stride, dtype in query_specs
+    )
+    with torch.accelerator.device_index(device):
+        kernel = cached_compile(mla_query, *q_args, s)
+        if batch > 1:
+            kernel = prepare_shared_carveout(kernel, device, 100)
+    return kernel
+
+
+@cache
+@compile_factory
 def compile_core(
     batch,
     heads,
@@ -45,32 +87,17 @@ def compile_core(
 ):
     """CuTe kernels (query, value) of one batch of rows (``q`` per request); under DCP
     (``dcp``: its size) the query publishes and the value is DcpValue."""
-    qnorm, kvnorm, qb, uk, uv, qinv, kinv, kv = (
-        fake(shape, stride, dtype, 4 if dtype == torch.float32 else 16)
-        for shape, stride, dtype in specs
-    )
-    query = fake((batch, heads, 576), (heads * 576, 576, 1), torch.uint8)
-    projected = fake((batch, 2112), (pitch, 1))
-    slots = fake((batch,), (1,), torch.int64, 8)
+    shape, stride, dtype = specs[4]  # W_UV
+    uv = fake(shape, stride, dtype, 4 if dtype == torch.float32 else 16)
     lengths = fake((batch // q,), (1,), torch.int32, 4)
     gate = fake((batch, heads * 128), (pitch, 1))
     output = fake((batch, heads * 128), (heads * 128, 1))
     latent = fake((batch, heads, 512))
-    f32, s = cutlass.Float32, make_fake_stream()
-    cp_async = heads == 12 and batch == 1
-    mla_query = query_type(heads, batch, q_b_cp_async=cp_async, dcp=dcp)
-    q_args: tuple = (projected, qnorm, kvnorm, qb, uk, kv, slots, qinv, kinv)
-    q_args += (f32(1e-6), query)
-    if dcp:  # this parity's q mailbox, its multicast address, rank
-        mailbox = fake((64, dcp * heads, 576), None, torch.uint8)
-        q_args += (mailbox, cutlass.Int64(0), cutlass.Int32(0))
-    q_args += tuple(
-        fake(shape, stride, dtype, 4) for shape, stride, dtype in query_specs
-    )
+    s = make_fake_stream()
+    kernels = [
+        compile_query(batch, heads, pitch, specs, device, dcp, query_type, query_specs)
+    ]
     with torch.accelerator.device_index(device):
-        kernels = [cute.compile(mla_query, *q_args, s)]
-        if batch > 1:
-            kernels = [prepare_shared_carveout(kernels[0], device, 100)]
         if dcp:
             uv_spec = specs[4]
             kernels.append(
@@ -79,7 +106,7 @@ def compile_core(
         else:
             v_args = (latent, uv, gate, lengths, output, s)
             value = MlaValue(heads, batch, q)
-            kernels.append(cute.compile(value, *v_args))
+            kernels.append(cached_compile(value, *v_args))
     return tuple(kernels)
 
 
@@ -191,6 +218,7 @@ class PreparedMla:
         specs = tuple(layout(w) for w in (*self.weights, kv.view(torch.uint8)))
         query_specs = tuple(layout(w) for w in self.query_buffers)
         self.query_views = tuple(to_cute(w, 4) for w in self.query_buffers)
+        self.core_specs = specs, query_specs
         for batch, q in self.cores:
             device = self.device.index
             dcp = self.dcp.size if self.dcp is not None else 0
@@ -211,6 +239,22 @@ class PreparedMla:
                 ones = torch.full((batch,), q, dtype=torch.int32, device=kv.device)
                 self.stock_core(kv, table, ones, batch, q, ones)
         return self
+
+    def late_query(self, batch):
+        """The ``late_wait`` MlaQuery of ``batch`` rows (dsa/verify.py's one-stream sparse schedule; without DCP),
+        same arguments as ``kernels[batch, q][0]``. After ``prepare_cache``."""
+        specs, query_specs = self.core_specs
+        return compile_query(
+            batch,
+            self.heads,
+            self.pitches[batch],
+            specs,
+            self.device.index,
+            0,
+            self.query_type,
+            query_specs,
+            late_wait=True,
+        )
 
     def prepare_dcp(self, batch):
         """(MlaQuery's publish arguments, DcpValue's mailbox arguments, parity and

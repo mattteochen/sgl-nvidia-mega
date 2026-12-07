@@ -167,6 +167,7 @@ def _moe_block(log, x, *, alt_stream=True, shared=True, deferred_ok=True):
     )
     mlp.__dict__.update(
         alt_stream=_Stream("alt", log) if alt_stream else None,
+        moe_a2a_backend=_Callable(None, **_NO_A2A),
         reduce_results=False,
         enable_shared_expert_fusion=False,
         _use_mega_moe=False,
@@ -3807,7 +3808,7 @@ def test_with_slot_hop_each_point_falls_back_to_sglang_where_the_hop_declines(
 
 @pytest.mark.parametrize("fused", [False, True])
 def test_shared_expert_tail_uses_sglang_fp4_helpers(monkeypatch, fused):
-    from sglang.srt.models import utils
+    from sglang.srt.layers.quantization import silu_fp4_quant_fusion
 
     from sgl_nvidia_mega.qwen3_5.moe import route
 
@@ -3818,12 +3819,12 @@ def test_shared_expert_tail_uses_sglang_fp4_helpers(monkeypatch, fused):
         down_proj=lambda x: (calls.append(("down", x)) or x, None),
     )
     monkeypatch.setattr(
-        utils,
+        silu_fp4_quant_fusion,
         "can_run_silu_fp4_quant_fusion",
         lambda mlp, x: calls.append(("eligible", mlp, x)) or fused,
     )
     monkeypatch.setattr(
-        utils,
+        silu_fp4_quant_fusion,
         "silu_and_mul_fp4_quant",
         lambda mlp, x: calls.append(("quantize", mlp, x)) or "quantized",
     )

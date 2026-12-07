@@ -6,9 +6,10 @@ beta; per-batch policies select the gate schedule and the projection row pitch."
 from functools import cache
 
 import cutlass
-import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ..common.host import fake, layout, stream, to_cute
 from ..common.policy import batch_table
@@ -36,6 +37,7 @@ SPEC_SCHEDULE = {
 
 
 @cache
+@compile_factory
 def executable(specs, heads, gate_mode, has_bias, device, tokens=1):
     args = tuple(fake(shape, stride, dtype) for shape, stride, dtype in specs)
     batch = specs[0][0][0]
@@ -48,7 +50,7 @@ def executable(specs, heads, gate_mode, has_bias, device, tokens=1):
     kernel = KdaSplit(heads, requests, gate_mode, has_bias, schedule, tokens)
     scalars = (cutlass.Float32(v) for v in (-5, 128**-0.5, 1e-6))
     with torch.accelerator.device_index(device):
-        return cute.compile(
+        return cached_compile(
             kernel, *args[:13], *scalars, *args[13:], make_fake_stream()
         )
 

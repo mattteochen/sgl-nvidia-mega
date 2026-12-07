@@ -49,7 +49,14 @@ SGLANG_READS = {
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
 # The candidate selector's top-k call this component serves
-SGLANG_MIRRORS = {"kernels/ops/sampling/topk.py:radix_topk": "4bd1e941f2b2bd60"}
+SGLANG_MIRRORS = {
+    "kernels/ops/sampling/topk.py:radix_topk": (
+        "4bd1e941f2b2bd60",
+        # sgl-project/sglang#50244: a sorted argument, default True; a call that
+        # passes it runs stock
+        "548a262de1eecda9",
+    )
+}
 
 
 logger = logging.getLogger(__name__)

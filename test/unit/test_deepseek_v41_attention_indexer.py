@@ -115,7 +115,13 @@ def _ops_modules(log):
         ),
         "sglang.srt.layers.attention.dsv4.indexer": dict(
             topk_transform_paged_bf16=rec("topk_paged_bf16"),
-            topk_transform_paged_from_metadata=rec("topk_full"),
+        ),
+        "sglang.srt.model_executor.forward_context": dict(
+            get_attn_backend=lambda: SimpleNamespace(
+                full_topk_indexer=SimpleNamespace(
+                    selector=SimpleNamespace(paged_from_metadata=rec("topk_full"))
+                )
+            ),
         ),
         "sglang.srt.layers.attention.dsv4.v41_indexer.scoring": dict(
             get_index_k_cache=rec("k_cache", "k"),

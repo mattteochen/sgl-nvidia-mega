@@ -1,34 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
-"""Routed MoE tail: one fused kernel finalizes this rank's top-16 rows, multicasts the
-latent partial and peer-stores the shared shard (three rotating parities), all-reduces
-and RMS-normalizes per K-slice, runs the K-split up projection and multicasts the output
-row into the next AttnRes mailbox. At TP8 B5+ and TP16 B9+ the experts publish the
-latent partial, WaveMoeTail.push the shared shard and WaveMoeTail does the rest. At
-``twoshot_batches`` the latent all-reduce is ``common.twoshot``: the experts push each
-partial chunk to its column owner, whose WaveMoeTail CTAs sum and multicast it."""
+"""Routed MoE tail over three rotating mailbox parities: the routed experts publish this
+rank's latent partial (multicast), the shared shard reaches the RS mailboxes (the shared
+down GEMM's peer stores, else WaveMoeTail.push), and one kernel all-reduces and
+RMS-normalizes the latent, runs the K-split up projection and multicasts the output row
+into the next AttnRes mailbox: WaveMoeTailExact at TP8 B1-4 and TP16 B1-8, WaveMoeTail at
+TP8 B5+ and TP16 B9+. At ``twoshot_batches`` the latent all-reduce is
+``common.twoshot``: the experts push each partial chunk to its column owner, whose
+WaveMoeTail CTAs sum and multicast it. The front-mode MoeTail (finalize in the tail) is
+not reached at the model's TP sizes."""
 
 import logging
 from functools import cache
 
 import cuda.bindings.driver as cuda
 import cutlass
-import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ..common.host import fake, prepare_shared_carveout, stream, tensor_maps, to_cute
 from ..common.policy import batch_table
 from ..common.twoshot import TwoShot
 from ..oproj.prepared import OprojMailbox
-from .tail import MoeTail, WaveMoeTail
+from .tail import MoeTail, WaveMoeTail, WaveMoeTailExact
 
 # MoE tail mailbox tokens (padded decode batches); small-batch front_poll G/W/S rows per
 # parity.
 CAP, POLL_CAP = 64, 8
 logger = logging.getLogger(__name__)
-_TP16_B8_WAVE_LOGGED = []
+_EXACT_LOGGED = []
 # Two-shot latent all-reduce batches per TP (B9+): 2-/4-node GB300, time per layer of RS
 # push + experts + WaveMoeTail, max over ranks, multicast vs two-shot: multicast is faster
 # at every TP8 batch and at TP16 B16-32; two-shot wins at TP16 B64.
@@ -45,29 +48,25 @@ def flat(t):
     return to_cute(t.reshape(-1), 16)
 
 
-# F1 (``tail.MoeTail`` fold): front-mode MoeTail runs the up projection beside the RMS squares
-# exchange and applies inv_rms on the owner's row sums. Not bitwise (the BF16 rounding moves from
-# x * inv * gamma to x * gamma and the output); GB300 TP16 c1 GSM-50 50/50, AL -0.43 %, median
-# TPOT -0.37 %. The fold is per row and per cluster, for any TP; WaveMoeTail (published
-# batches) does not fold.
-_TAIL_FOLD_LOGGED = []
+def exact(tp, batch):
+    """Batches the front MoeTail would serve (no WaveMoeTail publishes them) that fit
+    WaveMoeTailExact's layout (TP8 or TP16, a shard of 64-row tiles, at most 8 rows): the
+    experts publish the latent and WaveMoeTailExact finishes the tail. Versus the front
+    MoeTail it removes the tail's finalize and starts the latent all-reduce as the experts
+    finish. TP8 B5-8 keeps WaveMoeTail."""
+    fits = tp in (8, 16) and (7168 // tp) % 64 == 0 and batch <= 8
+    return fits and not wave_published(tp, batch)
 
 
-def log_fold(batch):
-    """Use-time engagement: called when a front-mode MoeTail batch is built with the fold (a
-    published / WaveMoeTail batch never logs)."""
-    if batch not in _TAIL_FOLD_LOGGED:  # once per process and batch, not per layer
-        _TAIL_FOLD_LOGGED.append(batch)
-        logger.info(
-            "NVIDIA megakernel: MoE tail RMS folded into the up projection (F1, not bitwise) B%d",
-            batch,
-        )
+def wave_published(tp, batch):
+    """WaveMoeTail batches: the experts publish and WaveMoeTail finishes."""
+    return batch > (4 if tp == 8 else 8)
 
 
 def published(tp, batch):
-    """The experts publish the latent and WaveMoeTail runs the tail (else MoeTail
-    front)."""
-    return batch > (4 if tp == 8 else 8)
+    """The experts publish the latent and WaveMoeTail (WaveMoeTailExact at ``exact``
+    batches) runs the tail (else MoeTail front)."""
+    return wave_published(tp, batch) or exact(tp, batch)
 
 
 def twoshot_batches(tp):
@@ -87,7 +86,9 @@ def umma_batches(tp):
 
 def shares(tp, batch, twoshot=False):
     """WaveMoeTail clusters share reduced latent rows (all 112 CTAs must be
-    co-resident)."""
+    co-resident); WaveMoeTailExact's CTAs poll their slices themselves."""
+    if exact(tp, batch):
+        return False
     return published(tp, batch) and WaveMoeTail(batch, tp, twoshot).reduce
 
 
@@ -128,6 +129,7 @@ class MoeTailBox:
 
 
 @cache
+@compile_factory
 def compile_tail(
     tp,
     batch,
@@ -138,12 +140,14 @@ def compile_tail(
     umma=False,
     deadline_ns=0,
     fold=False,
+    exact=False,
 ):
     """front: rows complete at the PDL wait; front_poll: three 0xffff-armed G/W/S parity
     slots polled per row and re-armed after use; publish (``published``): WaveMoeTail
     over the published mailboxes, reading the weight shard directly, not by TMA;
     twoshot: publish over the two-shot receive slots and gather. ``fold``: F1, front-mode
-    MoeTail only."""
+    MoeTail only (the model builds no front-mode tail since WaveMoeTailExact, so nothing
+    passes it; PUB8 supersedes F1). ``exact``: WaveMoeTailExact at publish batches."""
     m8, twoshot = mode in ("publish", "twoshot"), mode == "twoshot"
     vec = lambda n, dtype=BFloat16, align=16: fake((n,), None, dtype, align)
     slots = 3 * POLL_CAP if mode == "front_poll" else batch
@@ -156,7 +160,9 @@ def compile_tail(
     scalars: tuple = (Int64(0), Int64(0), Int32(0), Int32(0), Int32(CAP), Float32(1e-6))
     scalars += (Int32(2), Int32(CAP))
     kernel: MoeTail
-    if m8:
+    if m8 and exact:  # no shared reduced rows, no extra scalar
+        kernel = WaveMoeTailExact(batch, tp, early, deadline_ns)
+    elif m8:
         kernel = wave = WaveMoeTail(batch, tp, twoshot, early, umma, deadline_ns)
         scalars += (vec(3 * CAP * 3584),) if wave.reduce else ()
     else:
@@ -166,17 +172,18 @@ def compile_tail(
     options = "" if m8 else "--ptxas-options=--maxrregcount=120"
     with torch.accelerator.device_index(device):
         args = (*tensors, *scalars, make_fake_stream())
-        code = cute.compile(kernel, *args, options=options)
+        code = cached_compile(kernel, *args, options=options)
         # MoE tail requests 100% shared carveout so the next large PDL kernel can
         # coexist.
         return prepare_shared_carveout(code, device, 100)
 
 
 @cache
+@compile_factory
 def compile_push(batch, device, tp=8):
     args = (fake((batch, 7168)), fake((tp,), None, Int64), Int32(0), Int32(0))
     with torch.accelerator.device_index(device):
-        return cute.compile(
+        return cached_compile(
             WaveMoeTail(batch, tp).push, *args, Int32(CAP), make_fake_stream()
         )
 
@@ -238,10 +245,8 @@ class MoeTailWeights:
                 early=b in early,
                 umma=on,
                 deadline_ns=deadline_ns,
-                fold=mode == "front",
+                exact=exact(tp, b),
             )
-            if mode == "front":
-                log_fold(b)
             self.codes[b] = code, views, shares(tp, b, twoshot), twoshot
         shared = any(shares(tp, b, b in twoshots) for b in batches)
         if shared and resident_clusters(device) < 7:
@@ -275,11 +280,14 @@ class PreparedTail:
         self.tail_box, ordinal, count = placement
         eps = op.contract.rms_eps
         m8 = [b for b in batches if published(tp, b)]
-        if (
-            tp == 16 and 8 in m8 and not _TP16_B8_WAVE_LOGGED
-        ):  # once per process, not per layer
-            _TP16_B8_WAVE_LOGGED.append(True)
-            logger.info("NVIDIA megakernel: TP16 B8 MoE tail on WaveMoeTail (opt-in)")
+        exacts = [b for b in m8 if exact(tp, b)]
+        if exacts and not _EXACT_LOGGED:  # once per process, not per layer
+            _EXACT_LOGGED.append(True)
+            logger.info(
+                "NVIDIA megakernel: MoE tail B%s published by the experts, finished by "
+                "WaveMoeTailExact",
+                exacts,
+            )
         self.twoshots = twoshot_batches(tp) & set(m8)
         args = (
             tp,

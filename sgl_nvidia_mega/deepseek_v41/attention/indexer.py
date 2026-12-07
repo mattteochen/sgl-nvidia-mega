@@ -69,6 +69,7 @@ SGLANG_READS = {
         "sparse_page_indices",
         "low_ratio_req_indices",
         "low_ratio_pos_i64",
+        "full_topk_indexer",
     ),
     "srt/layers/attention/dsv4/metadata.py": (
         "deep_gemm_metadata",
@@ -97,10 +98,10 @@ SGLANG_READS = {
     ),
     "srt/layers/attention/dsv4/v41_indexer/__init__.py": ("is_sm100_or_newer",),
     "srt/layers/attention/dsv4/v41_indexer/scoring.py": ("get_index_k_cache",),
-    "srt/layers/attention/dsv4/indexer.py": (
-        "topk_transform_paged_bf16",
-        "topk_transform_paged_from_metadata",
-    ),
+    "srt/layers/attention/dsv4/indexer.py": ("topk_transform_paged_bf16",),
+    "srt/layers/attention/dsv4/v41_indexer/full_topk.py": ("selector",),
+    "srt/layers/attention/dsv4/v41_indexer/selector.py": ("paged_from_metadata",),
+    "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/layers/deep_gemm_wrapper/configurer.py": ("DEEPGEMM_PAGED_SPARSE_MQA_LOGITS",),
     "kernels/ops/attention/dsv4/fp4_indexer_rope.py": ("index_q_rope_pack_weights",),
     "kernels/ops/attention/dsv4/index_logits.py": (
@@ -326,11 +327,11 @@ class StepIndexer:
             if is_source:
                 self._table = self._publish(data, logits, paged, req, out)
             else:
-                from sglang.srt.layers.attention.dsv4.indexer import (
-                    topk_transform_paged_from_metadata,
-                )
+                from sglang.srt.model_executor.forward_context import get_attn_backend
 
-                topk_transform_paged_from_metadata(logits, paged, out, None)
+                # SGLang's full_topk_indexer.topk_decode, on its --dsa-topk-backend
+                selector = get_attn_backend().full_topk_indexer.selector
+                selector.paged_from_metadata(logits, paged, out)
         self._log_served(data.q_fp4.shape[0])
 
     @staticmethod

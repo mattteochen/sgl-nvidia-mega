@@ -52,6 +52,9 @@ SGLANG_READS = {
 # GB300 TP4 shard, SGLang's matmul vs the low-M kernel: 55.4 vs 47.5 us at 6 rows, but
 # 51.4 vs 50.8 us at 12 (cuBLAS is fast there), so batch 2 up keeps SGLang's bitwise
 TARGET_MAX_ROWS = 8
+# MXFP8 halves LM-head weight bytes (331 -> 165 MB at TP4), beating BF16 cuBLAS by
+# 40-65% across bs 2-8 (12-48 rows) on GB300 while reusing the same Mxfp8Weight copy.
+TARGET_MXFP8_WIDE_MAX_ROWS = 48
 # FlashInfer's token buckets: tuned at these, the low-M kernel is at least as fast at
 # the verify rows as tuned at them
 TUNING_ROWS = (1, 2, 4, 8)
@@ -84,10 +87,13 @@ class LowMLmHeadMethod:
         self.xload = xload
 
     def low_m(self, x: torch.Tensor, bias) -> bool:
+        max_rows = (
+            TARGET_MXFP8_WIDE_MAX_ROWS if self.mxfp8 is not None else TARGET_MAX_ROWS
+        )
         return (
             bias is None
             and x.dim() == 2
-            and 1 <= x.shape[0] <= TARGET_MAX_ROWS
+            and 1 <= x.shape[0] <= max_rows
             and x.dtype == torch.bfloat16
             and x.is_contiguous()
         )
@@ -104,7 +110,9 @@ class LowMLmHeadMethod:
         if self.mxfp8 is not None:
             from sgl_nvidia_mega.deepseek_v41.sm103 import lm_head_mxfp8
 
-            return lm_head_mxfp8.matmul(x, self.mxfp8, xload=self.xload)
+            if rows <= TARGET_MAX_ROWS:
+                return lm_head_mxfp8.matmul(x, self.mxfp8, xload=self.xload)
+            return lm_head_mxfp8.matmul_wide(x, self.mxfp8)
         if self.pinned:
             from sgl_nvidia_mega.deepseek_v41.sampler.pinned import pinned_mm
 
@@ -122,6 +130,7 @@ class LowMLmHeadMethod:
             lm_head_mxfp8.precompile(
                 *self.mxfp8.shape, self.weight.device, xload=self.xload
             )
+            lm_head_mxfp8.precompile_wide(self.mxfp8)
             return
         if self.pinned:
             return

@@ -2,9 +2,11 @@
 """Context-split DSA verify indexer, local side.
 
 Each of the ``world`` TP ranks scores the logical pages ``16 j + rank`` of every request (page-strided
-over the replicated index-K cache) and takes its exact local top-2048 as merge candidates: (FP32 score
-bits, global logical position), ``(0, -1)`` padded, under the merge's order (score desc, position asc).
-The 16-rank merge turns them into the KV slots the sparse core reads.
+over the replicated index-K cache) and takes its exact local top-``width`` as merge candidates, ``width``
+the merge's candidate count (not 2048): (FP32 score bits, global logical position), ``(0, -1)`` padded,
+ties by position ascending, so the set is exact against a deterministic single-rank top-2048's order. The
+16-rank merge turns them into the KV slots the sparse core reads; when a rank's candidates cannot certify the
+threshold, the merge's rescue rereads that rank's local scores (kept unmodified until the next layer).
 
 A row with causal length ``c`` owns a prefix of its local positions: every owned page below ``c // 64``
 is full, so ``L(c) = 64 * full + (c % 64 if page 16 * full + rank == c // 64 else 0)``.
@@ -22,15 +24,21 @@ SGLANG_READS = {
 }
 
 PAGE, PAGE_BITS, TOPK = 64, 6, 2048
-# Context guard: split a forward only when its longest causal length reaches this; below it the replicated
-# path is faster (the split's local logits + top-k + merge are a fixed cost). Measured crossover: 16-rank merge
-# unit B1 on GB300: +5.8 us/layer at 134K, ~0 at 338K, -13 us/layer at 600K; prepare-early moved it to 320000.
-SPLIT_MIN = 320000
-# Rows longer than this run the clustered candidate top-k (16384 beats 8192 at 8.4K local).
+# Context guard: split a forward only when its longest causal length reaches this. Below it the replicated path is
+# faster: the split's local logits, local top-k and merge are a fixed cost per layer, while the replicated indexer's
+# cost grows with the context; on the GB300 TP16 verify step the two cross at about this length.
+SPLIT_MIN = 250000
+# Candidates per rank in the split merge (its own symmetric buffer; SGLang's day-0 DCP merge sizes its own). With
+# 64-token page striding a row's top keys cluster on few ranks: on real AgentX rows (5 DSA layers, 96-160K) the
+# largest per-rank share of the global top-2048 reached p99 232 / max 239 (fair share 128), so 192 would leave the
+# certificate to the rescue on ~25 % of rows and 256 on none of them; the merge's fallback counters in the step
+# watch the margin.
+SPLIT_CAND_K = 256
+# Rows longer than this run the clustered candidate top-k (one block per row below it).
 CLUSTER_FLOOR = 16384
-# The clustered top-k's coarse bin width. At 10 bits ~5 % of real AgentX local rows overflow the 2048-entry tie
-# buffer and are redone exact on one block; 12 bits narrow the bin 4x (exact either way; 62.5K local rows that
-# overflowed ran 8 us instead of 23, non-overflowing rows +0.3 us; AgentX overflow 5.0 -> 0.9 %).
+# The clustered top-k's coarse bin width: a row whose threshold bin overflows the 2048-entry tie buffer is redone
+# exactly on one block; 12 bits narrow the bin 4x against 10, so far fewer real rows take that slow path (exact
+# either way).
 COARSE_BITS = 12
 
 
@@ -57,10 +65,10 @@ def local_length(lengths, rank, world):
 
 class LocalIndexer:
     """One per device, shared by every DSA layer of the verify graph. ``prepare`` runs once per forward (on the
-    index stream at forward start, else the first layer's call); ``run`` per layer returns the [rows, 2048, 2]
+    index stream at forward start, else the first layer's call); ``run`` per layer returns the [rows, width, 2]
     candidates."""
 
-    def __init__(self, device, *, requests, query_width, max_pages, world, rank):
+    def __init__(self, device, *, requests, query_width, max_pages, world, rank, width):
         self.world, self.rank, self.q = world, rank, query_width
         rows = requests * query_width
         self.local_pages = -(-max_pages // world)
@@ -72,11 +80,16 @@ class LocalIndexer:
         self.local_both = torch.zeros(2, rows, dtype=torch.int32, device=device)
         self.local_contexts = self.local_both[0].view(requests, query_width)
         self.local_lengths = self.local_both[1]
-        self.candidates = torch.empty(rows, TOPK, 2, dtype=torch.int32, device=device)
+        self.candidates = torch.empty(rows, width, 2, dtype=torch.int32, device=device)
         self.overflow_rows = overflow_rows(device)
         self.schedule = None
-        self.scores = None  # the last layer's local scores (tests)
+        self.scores = (
+            None  # the last layer's local scores (the merge's rescue reads them)
+        )
         self.prepared_for = None
+        # The prepare's completion on its stream; a one-stream step joins it once per forward (``join``).
+        self.prepared = torch.cuda.Event()
+        self.joined_for = None
 
     def prepare(self, table, step):
         """The forward's local subtable, local context / causal lengths and the DeepGEMM schedule over them.
@@ -95,19 +108,28 @@ class LocalIndexer:
         self.schedule = deep_gemm.get_paged_mqa_logits_metadata(
             self.local_contexts, PAGE, deep_gemm.get_num_sms()
         )
+        self.prepared.record()
         self.prepared_for = step
+        self.joined_for = None
 
-    def run(self, query, gates, cache, table, step):
+    def join(self, step, stream):
+        """Order ``stream`` after this forward's prepare, once per forward: the one-stream schedule scores on main,
+        while the prepare ran on the index stream at forward start (overlapping the KDA layers). Without a prepare
+        for ``step`` yet, ``run`` prepares inline on the scoring stream and nothing needs joining."""
+        if self.prepared_for is step and self.joined_for is not step:
+            stream.wait_event(self.prepared)
+            self.joined_for = step
+
+    def run(self, query, gates, cache, table, step, scored=None):
+        """``scored``: an event recorded once the local scoring is enqueued, before the candidate top-k."""
         import deep_gemm
         from sglang.kernels.ops.attention.dsa.paged_mqa_logits import (
             _restore_row_stride,
         )
-        from sglang.kernels.ops.attention.dsv4.topk import (
-            topk_transform_paged_candidates_v2,
-        )
 
         if self.prepared_for is not step:
             self.prepare(table, step)
+            self.joined_for = step  # prepared on this stream
         scores = deep_gemm.fp8_paged_mqa_logits(
             query.view(step.batch_requests, step.query_width, 32, 128),
             cache.view(-1, PAGE, 1, 132),
@@ -119,8 +141,20 @@ class LocalIndexer:
             clean_logits=False,
         )
         self.scores = _restore_row_stride(scores)
+        if scored is not None:
+            scored.record()
+        return self.select(self.scores)
+
+    def select(self, scores):
+        """This rank's candidates from its local ``scores`` [rows, >= local length] FP32 under
+        ``local_lengths``: the exact local top-``width`` set (ties by position ascending), as global
+        positions. ``scores`` stays unmodified (windows start at 0: no head mask), for the rescue."""
+        from sglang.kernels.ops.attention.dsv4.topk import (
+            topk_transform_paged_candidates_v2,
+        )
+
         topk_transform_paged_candidates_v2(
-            self.scores,
+            scores,
             self.local_lengths,
             out_candidates=self.candidates,
             world=self.world,
@@ -141,19 +175,23 @@ class SplitMerge:
     def __init__(self, group, max_rows):
         from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import DcpTopKMerge
 
-        self.merge = DcpTopKMerge.create(group, max_rows, TOPK, group.rank_in_group)
-        # Match the allocation factory without importing its private cand_k.
-        self.cand_k = (
-            (self.merge.buffer.numel() // (2 * max_rows) - TOPK) // group.world_size
-            if self.merge is not None
-            else 0
+        # SGLang's factory sizes world * cand_k + TOPK per row slot; the split slot also holds every candidate's
+        # translated slot (one word per entry), so the allocation's cand_k is twice the merge's
+        self.merge = DcpTopKMerge.create(
+            group, max_rows, TOPK, group.rank_in_group, cand_k=2 * SPLIT_CAND_K
         )
+        self.cand_k = SPLIT_CAND_K if self.merge is not None else 0
 
     def usable(self, rows):
         return self.merge is not None and self.merge.usable(rows)
 
-    def run(self, candidates, causal_lengths, row_table, out):
-        """``row_table``: [rows, pages] logical page -> KV page of each row (row stride 0 allowed)."""
+    def run(
+        self, candidates, scores, causal_lengths, row_table, out, release_at_entry=False
+    ):
+        """``candidates``: [rows, cand_k, 2] this rank's local top-cand_k; ``scores``: its local FP32 scores
+        [rows, >= local length] (the rescue reads them); ``row_table``: [rows, pages] logical page -> KV page
+        of each row (row stride 0 allowed). ``release_at_entry``: the merge releases its PDL dependents right
+        after its wait (the one-stream schedule's late MLA query)."""
         from ..sm103.dsa.split_merge import dcp_topk_merge
 
         if self.merge is None:
@@ -161,6 +199,7 @@ class SplitMerge:
         merge = self.merge
         dcp_topk_merge(
             candidates,
+            scores,
             causal_lengths,
             row_table,
             buffer=merge.buffer,
@@ -174,5 +213,6 @@ class SplitMerge:
             span=PAGE,
             cand_k=self.cand_k,
             split=True,
+            release_at_entry=release_at_entry,
         )
         return out

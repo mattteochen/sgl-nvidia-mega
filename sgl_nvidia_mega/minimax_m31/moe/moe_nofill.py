@@ -142,6 +142,8 @@ SGLANG_READS = {
         "get_is_capture_mode",
         "is_in_breakable_cuda_graph",
         "MoeDeferredFinalize",
+        "is_in_tc_piecewise_cuda_graph",
+        "router_quant_overlap",
         "get_moe_a2a_backend",
         "get_forward",
         "alt_stream",
@@ -205,15 +207,29 @@ SGLANG_READS = {
 # The SGLang functions whose body the slot's chain mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward": "db9f516620b93c18",
-    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward_normal": "1a64464f8e449287",
-    "srt/models/minimax_m3.py:MiniMaxM3MoE._forward_router_experts": "411b6f22751cf714",
+    # sgl-project/sglang#55052 reads the a2a backend resolved for the model, the same one on the target.
+    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward": (
+        "db9f516620b93c18",
+        "34ac56b81a5b2309",
+    ),
+    # sgl-project/sglang#51596 overlaps the routed input's quantize with the router
+    "srt/models/minimax_m3.py:MiniMaxM3MoE.forward_normal": (
+        "1a64464f8e449287",
+        "52fb1eb9769989e7",
+    ),
+    "srt/models/minimax_m3.py:MiniMaxM3MoE._forward_router_experts": (
+        "411b6f22751cf714",
+        "dd78b9f69260d2da",
+    ),
     "srt/models/minimax_m3.py:MiniMaxM3MoE._forward_shared_experts": "ea4847bab4f90d8a",
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward_deferred_finalize": (
         "af4b474cbaf33493"
     ),
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE._dispatch_with_pre_quant": (
-        "dcdefc28cf643081"
+        "dcdefc28cf643081",
+        # sgl-project/sglang#51269 (a gathered MXFP8 scale, which only DeepSeek-V4.1
+        # on ROCm passes)
+        "066065864dbe2a0b",
     ),
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.run_moe_core": "7791bbcf5a6441c8",
     "srt/layers/quantization/compressed_tensors/compressed_tensors.py:"
@@ -221,13 +237,20 @@ SGLANG_MIRRORS = {
     "srt/layers/quantization/minimax_m3_nvfp4.py:MiniMaxM3Nvfp4MoE.apply_weights": (
         "022f63bb0f5b24b8"
     ),
-    "srt/layers/moe/moe_runner/runner.py:MoeRunner.run": "23230fc181ea929e",
+    # sgl-project/sglang#47588 passes a permute platform that only the SAIL backend sets.
+    "srt/layers/moe/moe_runner/runner.py:MoeRunner.run": (
+        "23230fc181ea929e",
+        "53b7c5006253cdba",
+    ),
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
     "fused_experts_none_to_flashinfer_trtllm_routed": "c0e95a2359e3dd45",
     # sgl-project/sglang#50195 passes the ignored output buffer on the logits-routed
     # path too; the routed-top-k path the slot follows already passed it
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:"
-    "fused_experts_none_to_flashinfer_trtllm_fp4": "0dfa54f6aadafdb9",
+    "fused_experts_none_to_flashinfer_trtllm_fp4": (
+        "0dfa54f6aadafdb9",
+        "96b22ce858ed7e46",
+    ),
 }
 
 logger = logging.getLogger(__name__)
@@ -562,13 +585,16 @@ def quant_info(layer) -> Any:
     )
 
 
-def routed_fp4(dispatch_output, quant_info, runner_config, quant: PerTokenQuant):
+def routed_fp4(
+    dispatch_output, quant_info, runner_config, quant: PerTokenQuant, pre=None
+):
     """``fused_experts_none_to_flashinfer_trtllm_fp4(..., use_routed_topk=True)``
     under the deferred finalize, for the branch every served layer takes: the
     dispatch hands bf16 rows, per-token activations, no hidden padding. The quantize
     runs on ``quant``'s buffers; the MoE call (with the output buffer the stock call
     allocates for FlashInfer's autotune lookup, flashinfer-ai/flashinfer#6077, which a
-    deferred finalize ignores) and its wrapping are the stock ones."""
+    deferred finalize ignores) and its wrapping are the stock ones. ``pre`` is the
+    quantize ``forward`` launched ahead, with the event the MoE waits for."""
     from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 
@@ -586,7 +612,11 @@ def routed_fp4(dispatch_output, quant_info, runner_config, quant: PerTokenQuant)
             "moe_nofill: the routed MoE left the branch the slot was built for "
             "(bf16 dispatch, unpadded, per-token activations, deferred finalize)"
         )
-    hs_fp4, hs_scale, per_token_scale = quant(hidden_states)
+    if pre is None:
+        hs_fp4, hs_scale, per_token_scale = quant(hidden_states)
+    else:
+        (hs_fp4, hs_scale, per_token_scale), ready = pre
+        torch.cuda.current_stream().wait_event(ready)
     activation_type = fit.get_activation_type(
         runner_config.activation, is_gated=runner_config.is_gated
     )
@@ -634,7 +664,9 @@ def routed_fp4(dispatch_output, quant_info, runner_config, quant: PerTokenQuant)
     return StandardCombineInput(hidden_states=result)
 
 
-def experts_deferred(experts, hidden_states, topk_output, quant: PerTokenQuant):
+def experts_deferred(
+    experts, hidden_states, topk_output, quant: PerTokenQuant, pre=None
+):
     """``FusedMoE.forward_deferred_finalize(hidden_states, topk_output)``: SGLang's
     dispatch and combine around the routed core (``run_moe_core``: the quant method's
     ``apply``, the scheme's ``apply_weights``, its runner's fused function)."""
@@ -646,23 +678,25 @@ def experts_deferred(experts, hidden_states, topk_output, quant: PerTokenQuant):
             quant_info(experts),
             experts.scheme.runner.config,
             quant,
+            pre,
         )
     return experts.dispatcher.combine(combine_input=combine_input)
 
 
-def _router_experts(mlp, x, quant: PerTokenQuant):
-    """``MiniMaxM3MoE._forward_router_experts(x, defer_finalize=True)``."""
+def _router_experts(mlp, x, quant: PerTokenQuant, pre=None):
+    """``MiniMaxM3MoE._forward_router_experts(x, defer_finalize=True, pre_quant=pre)``."""
     router_logits = mlp._compute_router_logits(x)
     topk_output = mlp.topk(x, router_logits)
-    return experts_deferred(mlp.experts, x, topk_output, quant)
+    return experts_deferred(mlp.experts, x, topk_output, quant, pre)
 
 
 def forward(mlp, x: torch.Tensor, quant: PerTokenQuant):
     """``MiniMaxM3MoE.forward(x)`` (no a2a backend: ``forward_normal``) of a step that
-    defers the finalize, on rows ``x``: the shared expert on the current stream and the
-    routed experts on ``mlp.alt_stream`` while capturing (SGLang's condition),
-    otherwise one after the other; the deferred-finalize handoff. ``quant`` is the
-    routed experts' quantize."""
+    defers the finalize, on rows ``x``: while capturing (SGLang's condition) the routed
+    input's quantize (where SGLang overlaps it with the router) and the shared expert on
+    the current stream and the routed experts on ``mlp.alt_stream``, otherwise one
+    after the other; the deferred-finalize handoff. ``quant`` is the routed experts'
+    quantize."""
     from sglang.srt.layers.moe.utils import sum_post_experts_output
     from sglang.srt.models.minimax_m3 import (
         MoeDeferredFinalize,
@@ -678,9 +712,15 @@ def forward(mlp, x: torch.Tensor, quant: PerTokenQuant):
     ):
         current_stream = torch.cuda.current_stream()
         mlp.alt_stream.wait_stream(current_stream)
+        pre = None
+        if getattr(mlp, "router_quant_overlap", False):
+            from sglang.srt.models.minimax_m3 import is_in_tc_piecewise_cuda_graph
+
+            if not is_in_tc_piecewise_cuda_graph():
+                pre = quant(x), current_stream.record_event()
         shared_output = mlp._forward_shared_experts(x)
         with torch.cuda.stream(mlp.alt_stream):
-            routed = _router_experts(mlp, x, quant)
+            routed = _router_experts(mlp, x, quant, pre)
         current_stream.wait_stream(mlp.alt_stream)
     else:
         shared_output = mlp._forward_shared_experts(x)

@@ -10,9 +10,10 @@ The host must complete commit/restore before launching the next verify.
 from functools import cache
 
 import cutlass
-import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ..common.host import fake, layout, stream, to_cute
 from .kernel import KdaSplit
@@ -46,6 +47,7 @@ def verify_schedule(requests, queries, device, heads=None):
 
 
 @cache
+@compile_factory
 def executable(specs, heads, requests, queries, mode, has_bias, device, schedule=None):
     args = tuple(fake(*spec) for spec in specs)
     kernel = KdaSplit(
@@ -59,7 +61,7 @@ def executable(specs, heads, requests, queries, mode, has_bias, device, schedule
     )
     scalars = tuple(cutlass.Float32(v) for v in (-5, 128**-0.5, 1e-6))
     with torch.accelerator.device_index(device):
-        return cute.compile(
+        return cached_compile(
             kernel, *args[:13], *scalars, *args[13:], make_fake_stream()
         )
 

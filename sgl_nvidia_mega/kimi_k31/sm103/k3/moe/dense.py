@@ -9,6 +9,8 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ..common.host import architecture, dynamic_fake, dynamic_view, stream
 from ..common.primitives import launch
 from ..gemm.projection import PreparedProjection
@@ -42,10 +44,13 @@ class DenseSitu:
 
 
 @cache
+@compile_factory
 def _compile_activation(hidden, padded, arch):
     args = (dynamic_fake(2), dynamic_fake(2), *map(cutlass.Float32, (4, 25)))
     kernel = DenseSitu(hidden, padded)
-    return cute.compile(kernel, *args, make_fake_stream(), options=f"--gpu-arch={arch}")
+    return cached_compile(
+        kernel, *args, make_fake_stream(), options=f"--gpu-arch={arch}"
+    )
 
 
 class PreparedDenseMLP:

@@ -35,6 +35,8 @@ import torch
 from cutlass import Float32, Int64
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ..k3.common.host import dynamic_view, fake, stream
 from ..k3.common.primitives import (
     add_rn,
@@ -350,6 +352,7 @@ class KdaCommit:
 
 
 @cache
+@compile_factory
 def compile_kda_commit(layers, heads, k_heads, dim, ring, conv_elems, track_interval):
     # The request count is symbolic: one compile serves every batch the host commits (an
     # unpadded bs keyed the cache and compiled at serving time).
@@ -363,7 +366,13 @@ def compile_kda_commit(layers, heads, k_heads, dim, ring, conv_elems, track_inte
         + (i64, i64, i64, i64, i32, i32)
     )
     kernel = KdaCommit(layers, heads, k_heads, dim, ring, conv_elems, track_interval)
-    return cute.compile(kernel, *args, make_fake_stream())
+    return cached_compile(kernel, *args, make_fake_stream())
+
+
+def kda_commit_serves(rawk, window):
+    """Whether KdaCommit folds this ring: it prefetches STEPS ring steps per slot and
+    folds at most STEPS accepted steps (``range_constexpr(STEPS)``, shared memory)."""
+    return rawk.shape[3] >= STEPS and window.shape[2] <= STEPS
 
 
 def kda_commit(
@@ -392,9 +401,8 @@ def kda_commit(
         all(t[0].is_contiguous() for t in (temporal, rawk, rawv, gk, beta, conv))
         and window[0, 0].is_contiguous()
         and temporal.shape[4] == dim
-        and ring >= STEPS
+        and kda_commit_serves(rawk, window)
         and window.shape[3:] == conv.shape[2:]
-        and window.shape[2] <= STEPS
     )
     dtypes = (
         rawk.dtype == rawv.dtype == conv.dtype == window.dtype == torch.bfloat16

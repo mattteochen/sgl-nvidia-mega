@@ -23,6 +23,8 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ..k3.common.host import (
     dynamic_fake,
     dynamic_view,
@@ -167,16 +169,18 @@ def rstd_512(sum_sq, eps):
 
 
 @cache
+@compile_factory
 def compile_gather(rows, width, tp, deadline_ns):
     x = fake((rows, width), (width, 1))
     box = fake((tp, rows, HIDDEN), (rows * HIDDEN, HIDDEN, 1))
     eps, row, weight = cutlass.Float32(1e-6), dynamic_fake(2), fake((HIDDEN,), (1,))
     tail = (row, dynamic_fake(3), weight, weight, weight, row, None, None, eps, eps)
     args = (x, box, cutlass.Int64(0), cutlass.Int32(0), *tail)
-    return cute.compile(GatherFused(width, deadline_ns), *args, make_fake_stream())
+    return cached_compile(GatherFused(width, deadline_ns), *args, make_fake_stream())
 
 
 @cache
+@compile_factory
 def compile_insert(rows, layers, max_pos, block):
     kv = fake((rows, layers * ROW), (layers * ROW, 1))
     norms = fake((layers, LATENT), (LATENT, 1))
@@ -187,7 +191,7 @@ def compile_insert(rows, layers, max_pos, block):
     pools = fake((layers,), (1,), torch.int64, 8)
     args = (kv, norms, positions, cos_sin, slots, commit, pools)
     args += (cutlass.Float32(1.0), cutlass.Float32(1e-6))
-    return cute.compile(ContextInsert(block), *args, make_fake_stream())
+    return cached_compile(ContextInsert(block), *args, make_fake_stream())
 
 
 class DraftAux:

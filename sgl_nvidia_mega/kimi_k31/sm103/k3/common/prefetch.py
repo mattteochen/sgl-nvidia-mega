@@ -12,6 +12,8 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from .host import fake
 from .primitives import launch, prefetch_bulk, thread
 
@@ -57,7 +59,8 @@ class L2Prefetch:
 
 
 @functools.cache
+@compile_factory
 def compile_kernel(count, grid, carveout, device_index):
     ranges = fake((count, 2), None, torch.int64)
     with torch.accelerator.device_index(device_index):
-        return cute.compile(L2Prefetch(grid, carveout), ranges, make_fake_stream())
+        return cached_compile(L2Prefetch(grid, carveout), ranges, make_fake_stream())

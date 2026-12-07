@@ -56,7 +56,16 @@ class MlaQuery:
     mailbox, its multicast address and the rank): each CTA also multicasts the query
     bytes it wrote into head block ``rank`` of every rank's Lamport q mailbox
     (mla.dcp.DcpBox), then polls its share of the gathered mailbox until no word is
-    the sentinel, so the next kernel reads the gathered query."""
+    the sentinel, so the next kernel reads the gathered query.
+
+    ``late_wait``: the PDL wait moves from before the current-token reads to the kernel's end (the trigger stays at
+    the old wait's place). For a launch whose current-token inputs are all complete when it launches: behind a
+    predecessor that releases its dependents only after its own wait returned or at entry while itself launched
+    behind one that did (dsa/verify.py's one-stream sparse schedule: the paged top-k triggers at entry, and it
+    launches behind the paged logits, which release at exit). The end wait keeps the chain transitive: this
+    grid completes only after its predecessor did, so a dependent's wait covers both. Same mechanism as vLLM's
+    MlaQuery(late=True) (vllm-project/vllm f4c96184b890, vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/
+    mla/query.py, Apache-2.0: no wait at entry, the wait at the end; its DSA overlap mode "late_front")."""
 
     def __init__(
         self,
@@ -65,7 +74,11 @@ class MlaQuery:
         *,
         q_b_cp_async: bool = False,
         dcp: int = 0,
+        late_wait: bool = False,
     ):
+        if late_wait and dcp:
+            raise ValueError("MlaQuery late_wait: the DCP query gathers after its wait")
+        self.late_wait = late_wait
         tiled = TILED_FROM[heads]
         self.heads, self.batch, self.wide = heads, batch, batch >= tiled
         self.dcp = dcp
@@ -84,6 +97,19 @@ class MlaQuery:
     def __call__(self, *args):
         kernel = self.tiled if self.wide else self.kernel
         launch(kernel, args, self.grid, 256, **self.options)
+
+    @cute.jit
+    def entry_sync(self):
+        """Before the current-token reads: the PDL wait (unless ``late_wait``), then release the dependents."""
+        if cutlass.const_expr(not self.late_wait):
+            cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def exit_sync(self):
+        """``late_wait``: the PDL wait at the kernel's end."""
+        if cutlass.const_expr(self.late_wait):
+            cute.arch.griddepcontrol_wait()
 
     @cute.jit
     def live(self, token):
@@ -192,8 +218,7 @@ class MlaQuery:
                 src = w_qb.iterator + (head * 192 + part * R) * 1536 + c * 8
                 copy_evict(dst, src)
             cute.arch.cp_async_commit_group()
-        cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        self.entry_sync()
         qsi = q_scale_inv[0]
         xv = cute.make_rmem_tensor((B, 8), Float32)
         for b in cutlass.range_constexpr(B):
@@ -276,6 +301,7 @@ class MlaQuery:
         if cutlass.const_expr(self.dcp):
             self.gathered(args, tid)
         self.finish(args, tid, part, head, tok0)
+        self.exit_sync()
 
     @cute.jit
     def insert(self, args, ss, tok0, j, valid, tid):
@@ -369,8 +395,7 @@ class MlaQuery:
         if tid < 192:
             copy_evict(qa.iterator + tid * 8, w_qa.iterator + tid * 8)
         cute.arch.cp_async_commit_group()
-        cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        self.entry_sync()
         for c in range(tid, T * 192, 256):
             t, j = c // 192, c % 192
             if self.live(tok0 + t):
@@ -428,7 +453,11 @@ class MlaQuery:
                         b = (z[n][2 * s], z[n][2 * s + 1])
                         mma_into(acc[m * 3 + n, None], a, b, bf16=True)
         cute.arch.sync_threads()
-        cute.arch.cluster_arrive_relaxed()  # x is consumed: peers may fill qn
+        # x is consumed: peers may fill qn. They fill it with async-proxy DSMEM bulk copies over rows
+        # this CTA read through the generic proxy, so the reads are fenced against the async proxy
+        # and the arrival releases them (a relaxed arrival does not order this write-after-read).
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.cluster_arrive()
         for i in cutlass.range_constexpr(MT * 12):
             red[warp, i, lane] = acc[i // 4, i % 4]
         cute.arch.sync_threads()
@@ -479,3 +508,4 @@ class MlaQuery:
         if cutlass.const_expr(self.dcp):
             self.gathered(args, tid)
         self.finish(args, tid, part, head, tok0)
+        self.exit_sync()

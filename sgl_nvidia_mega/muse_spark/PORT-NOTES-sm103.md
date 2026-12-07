@@ -31,6 +31,13 @@ Engaged on a GB300 TP4 server (`--tp-size 4 --ep-size 4 --quantization modelopt_
 
 `pull_bounded` stays off on SGLang `306ccf6` (its source pin does not match `pull_gather_bounded.cuh`).
 
+## One request at TP8: verify_mk
+
+`verify_mk` (opt-in, `MUSE_VR_VERIFY_MK=1`) runs TensorRT-LLM's Muse Spark decode megakernel, ported to sm_103a, on
+target layers 1-60 of the one-request verify step at TP8 = EP8 with FP8 KV pages of 128 and 8 draft tokens; any other
+setup is refused at install, and any other step runs SGLang's layers. The loader registers it on sm_103 only
+(`components.SM103`). [sm103/README.md](sm103/README.md) describes the port.
+
 ## Checked on a GB300
 
 NVIDIA GB300 (152 SMs, CUDA 13.4), image `lmsysorg/sglang@sha256:9e6f6097...` (SGLang `306ccf6`), TP4, Muse Spark

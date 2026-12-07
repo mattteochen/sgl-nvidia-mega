@@ -105,12 +105,13 @@ class _Calls(list):
     def __init__(self):
         super().__init__()
         self.xload = []
+        self.wide = []
 
 
 @pytest.fixture
 def stream(monkeypatch):
     """The MXFP8 stream on CPU (x @ dequantize(q).T); records each call's rows (and in
-    ``.xload`` the build each call asked for)."""
+    ``.xload`` the build each call asked for, ``.wide`` the wide MXFP8 calls)."""
     calls = _Calls()
 
     def matmul(x, q, *, out=None, xload=False):
@@ -118,7 +119,12 @@ def stream(monkeypatch):
         calls.xload.append(xload)
         return (x.float() @ lh.dequantize(q).float().T).to(torch.bfloat16)
 
+    def matmul_wide(x, q):
+        calls.wide.append(x.shape[0])
+        return (x.float() @ lh.dequantize(q).float().T).to(torch.bfloat16)
+
     monkeypatch.setattr(lh, "matmul", matmul)
+    monkeypatch.setattr(lh, "matmul_wide", matmul_wide)
     monkeypatch.setattr(lh, "precompile", lambda *a, **k: None)
     monkeypatch.setattr(logits, "low_m_lm_head_supported", lambda: True)
     monkeypatch.setitem(
@@ -157,7 +163,7 @@ def test_the_slots_need_their_low_m_heads(monkeypatch):
     assert plan.MEASUREMENT_ONLY_SLOTS == {"draft_lm_head_mxfp8"}
 
 
-@pytest.mark.parametrize("rows", [1, 5, 6, 8, 9, 12])
+@pytest.mark.parametrize("rows", [1, 5, 6, 8, 9, 12, 48, 49])
 def test_the_target_streams_1_to_8_rows_and_sglangs_matmul_above(stream, rows):
     model = _model()
     w = model.lm_head.weight
@@ -165,12 +171,15 @@ def test_the_target_streams_1_to_8_rows_and_sglangs_matmul_above(stream, rows):
     x = torch.randn(rows, DIM).to(torch.bfloat16)
     ours = model.logits_processor._compute_lm_head(x, head)
     theirs = model.logits_processor._compute_lm_head(x, model.lm_head)
+    want = (x.float() @ lh.dequantize(lh.shared(w)).float().T).to(torch.bfloat16)
     if rows <= 8:
-        assert stream == [rows]
-        want = (x.float() @ lh.dequantize(lh.shared(w)).float().T).to(torch.bfloat16)
+        assert stream == [rows] and stream.wide == []
+        assert torch.equal(ours, want)
+    elif rows <= logits.TARGET_MXFP8_WIDE_MAX_ROWS:
+        assert stream == [] and stream.wide == [rows]
         assert torch.equal(ours, want)
     else:
-        assert stream == [] and torch.equal(ours, theirs)
+        assert stream == [] and stream.wide == [] and torch.equal(ours, theirs)
 
 
 def test_build_streams_with_the_slot_and_checks_against_sglang(stream, monkeypatch):

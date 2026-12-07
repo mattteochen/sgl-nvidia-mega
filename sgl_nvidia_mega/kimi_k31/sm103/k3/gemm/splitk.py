@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from FlashInfer v0.7.0.post1 (Apache-2.0):
 # flashinfer/gemm/kernels/dense_bf16_gemm_sm100_splitk.py
+# SplitKPushGemm (below SplitKGemm) is adapted from vLLM (https://github.com/vllm-project/vllm),
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/gemm/splitk.py at f4c96184,
+# Apache License 2.0, Copyright contributors to the vLLM project. Changed: built on this file's
+# SplitKGemm, its peer stores follow WaveMoeTail.push_kernel's RS mailbox slot layout, and
+# negative-zero halves are stored as +0.
 """FlashInfer 0.7.0.post1 ``SplitKDenseGemmKernel`` (``dense_bf16_gemm_sm100_splitk``)
 reduced to our use (PDL, no bias) with the weight (kernel-A) TMA issued through a
 device tensor map with an L2 evict_first policy, and its synchronization fixed: the
@@ -378,3 +384,427 @@ class SplitKGemm:
             rD.store(rAcc.load().to(c_dtype))
             # Preserve TMEM coordinates; the copy predicates output tails.
             cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+
+
+# Ported from vLLM (Apache-2.0) commit f4c96184b890ca03ae7bcc0eb307dd03544b629c,
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/gemm/splitk.py.
+# Split-1 GEMM whose epilogue also peer-stores its rows into the MoE tail's RS
+# mailboxes (the stores and slot layout of ``WaveMoeTail.push_kernel``), so the rows
+# land as each CTA finishes instead of after the whole GEMM and a push launch.
+from ..common.primitives import load_words, no_neg_zero, store_relaxed  # noqa: E402
+
+ROW = 7168  # the hidden size: one contiguous output row
+
+
+class SplitKPushGemm(SplitKGemm):
+    """``SplitKGemm`` at split 1 whose epilogue threads, once their [cta_m, cta_n] tile
+    is stored, store it again into slot (parity, rank) of every peer's RS mailbox:
+    row ``token``, shard ``column // (ROW / tp)``, negative-zero halves made +0."""
+
+    def __init__(self, *, tactic: SplitKTactic, tp: int):
+        super().__init__(tactic=tactic)
+        assert self.split_k == 1, "push epilogue: split 1 only"
+        assert self.cta_m % 8 == 0 and (self.cta_m * self.cta_n // 8) % 128 == 0
+        self.tp, self.shard = tp, ROW // tp
+        self.chunks = self.cta_m * self.cta_n // 8  # 16-byte chunks per tile
+
+    @cute.experimental.jit
+    def __call__(
+        self, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor, a_map: cutlass.Int64,
+        peers: cute.Tensor, parity: cutlass.Int32, rank: cutlass.Int32,
+        capacity: cutlass.Int32, stream: _cuda.CUstream,
+    ):  # fmt: skip
+        self.kernel(a, b, c, a_map, peers, parity, rank, capacity).launch(
+            grid=(
+                cute.ceil_div(c.layout.shape[0], self.cta_m),
+                cute.ceil_div(c.layout.shape[1], self.cta_n) * self.split_k,
+                c.layout.shape[2],
+            ),
+            block=(self.threads_per_cta, 1, 1),
+            cluster=self.cluster_shape,
+            smem=cute.Int64(utils.get_smem_capacity_in_bytes("sm_100")),
+            stream=stream,
+            use_pdl=True,
+        )
+
+    @cute.experimental.kernel
+    def kernel(
+        self, mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, a_map: cutlass.Int64,
+        peers: cute.Tensor, parity: cutlass.Int32, rank: cutlass.Int32,
+        capacity: cutlass.Int32,
+    ):  # fmt: skip
+        """``SplitKGemm.kernel`` at split 1, then ``push_rows`` in the epilogue warps."""
+        stages = self.num_ab_stage
+        ab_dtype = mA.element_type
+        majors = (utils.LayoutEnum.from_tensor(t).mma_major_mode() for t in (mA, mB))
+        tiled_mma = sm100_utils.make_trivial_tiled_mma(
+            ab_dtype, ab_dtype, *majors, self.acc_dtype, self.cta_group,
+            self.mma_tiler_mn,
+        )  # fmt: skip
+
+        mnk_tiler = (self.mma_tiler_mn[0], self.mma_tiler_mn[1], self.cta_k)
+        block_idx = cute.arch.block_idx()
+        bidx = block_idx[0]
+        split_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+        n_idx = block_idx[1] // self.split_k
+        l_idx = block_idx[2]
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+
+        shape = (tiled_mma, mnk_tiler, ab_dtype, stages)
+        sA = _smem(ab_dtype, None, 1024, sm100_utils.make_smem_layout_a(*shape))
+        sB = _smem(ab_dtype, None, 1024, sm100_utils.make_smem_layout_b(*shape))
+        acc_layout = cute_ext.make_tmem_layout_acc(
+            tiled_mma, self.mma_tiler_mn, acc_stage=1
+        )
+        bar_full = _smem(cutlass.Int64, stages, 8).iterator
+        bar_empty = _smem(cutlass.Int64, stages, 8).iterator
+        bar_tma_epilog = _smem(cutlass.Int64, 1, 8).iterator  # FlashInfer's bias
+        bar_mma_epilog = _smem(cutlass.Int64, 1, 8).iterator
+        bar_tmem_alloc = _smem(cutlass.Int64, 1, 8).iterator
+        tmem_base_ptr = _smem(cutlass.Int32, 1, 4).iterator
+        mailbox, bar_reduce = sA, bar_mma_epilog  # split 1: compile-time dead
+
+        if warp_idx == 0:
+            with cute.arch.elect_one():
+                for i in range(stages):
+                    cute.arch.mbarrier_init(bar_full + i, 2)
+                    cute.arch.mbarrier_init(bar_empty + i, 1)
+                cute.arch.mbarrier_init(bar_tma_epilog, 32)
+                cute.arch.mbarrier_init(bar_mma_epilog, 1)
+                cute.arch.mbarrier_init(bar_tmem_alloc, 160)
+
+        cute.arch.mbarrier_init_fence()
+        cute.arch.barrier()
+
+        k_tile_count = cute.size(mA, mode=[1]) // self.cta_k // self.split_k
+        k_tile_start = split_rank * k_tile_count
+
+        # Warp 3 is idle; warps 4-7 run the epilogue and the peer stores.
+        tiles = (k_tile_start, k_tile_count)
+        if warp_idx == 0:
+            self.weight_warp(bar_full, bar_empty, sA, a_map, bidx * self.cta_m, *tiles)
+        elif warp_idx == 1:
+            b_tile = cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx))
+            b_map = cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B")
+            self.activation_warp(bar_full, bar_empty, b_tile, sB, b_map, *tiles)
+        elif warp_idx == 2:
+            k_blocks = self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2])
+            self.mma_warp(
+                bar_full, bar_empty, bar_mma_epilog, bar_tmem_alloc, tiled_mma, sA, sB,
+                tmem_base_ptr, acc_layout, k_blocks, k_tile_count,
+            )  # fmt: skip
+        elif warp_idx >= 4:
+            epi_tid = cute.arch.thread_idx()[0] - 128
+            tile = cute.local_tile(mC, (self.cta_m, self.cta_n), (bidx, n_idx, l_idx))
+            self.epilog_warp(
+                bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr, acc_layout, tile,
+                epi_tid, mC.element_type,
+                utils.LayoutEnum.from_tensor(mC), mailbox, bar_reduce, split_rank,
+            )  # fmt: skip
+            self.push_rows(mC, bidx, n_idx, epi_tid, peers, parity, rank, capacity)
+
+    @cute.experimental.jit
+    def push_rows(
+        self, mC: cute.Tensor, bidx: cutlass.Int32, n_idx: cutlass.Int32,
+        epi_tid: cutlass.Int32, peers: cute.Tensor, parity: cutlass.Int32,
+        rank: cutlass.Int32, capacity: cutlass.Int32,
+    ):  # fmt: skip
+        """The tile's rows, just stored by the 128 epilogue threads, into the peers'
+        RS slots: one 16-byte chunk per thread per pass."""
+        # Order the epilogue threads' tile stores before their reads (CTA scope).
+        cute.arch.barrier(barrier_id=1, number_of_threads=self.epilog_threads)
+        batch = cute.size(mC, mode=[1])
+        per_row = self.cta_m // 8
+        for p in cutlass.range_constexpr((self.chunks + 127) // 128):
+            j = epi_tid + 128 * p
+            token = n_idx * self.cta_n + j // per_row
+            column = bidx * self.cta_m + 8 * (j % per_row)
+            if token < batch:
+                row = mC.iterator + token * ROW + column
+                words = load_words(row, count=4, mutable=True)
+                offset = ((parity * self.tp + rank) * capacity + token) * self.shard
+                offset += column % self.shard
+                packed = tuple(no_neg_zero(w) for w in words)
+                peer = peers[column // self.shard]
+                store_relaxed(peer + cutlass.Int64(offset) * 2, packed)
+
+
+class PersistentPushGemm(SplitKPushGemm):
+    """``SplitKPushGemm`` on ``ctas`` persistent CTAs: CTA c computes the output tiles
+    c, c + ctas, ... (kernel-M, ``cta_m`` rows each) one after another. The weight warp
+    streams every tile's K stages through one stage ring, so the next tile's weights
+    load while this tile's MMAs and push run; the accumulator is double-buffered in
+    TMEM, so tile i's epilogue (store, peer push) overlaps tile i + 1's MMAs. Each tile is
+    the same split-1 MMA chain as ``SplitKPushGemm``'s, so the rows are bit-identical.
+
+    For a GEMM that runs beside a grid holding most SMs (the shared expert's down rows
+    beside the routed experts): its CTAs need whole SMs, so one CTA per tile would run in
+    waves on the few SMs left, each wave paying the per-CTA fixed cost again."""
+
+    ACC_STAGES = 2
+
+    def __init__(self, *, tactic: SplitKTactic, tp: int, ctas: int):
+        super().__init__(tactic=tactic, tp=tp)
+        assert ctas >= 1
+        self.ctas = ctas
+
+    @cute.experimental.jit
+    def __call__(
+        self, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor, a_map: cutlass.Int64,
+        peers: cute.Tensor, parity: cutlass.Int32, rank: cutlass.Int32,
+        capacity: cutlass.Int32, stream: _cuda.CUstream,
+    ):  # fmt: skip
+        self.kernel(a, b, c, a_map, peers, parity, rank, capacity).launch(
+            grid=(
+                self.ctas,
+                cute.ceil_div(c.layout.shape[1], self.cta_n),
+                c.layout.shape[2],
+            ),
+            block=(self.threads_per_cta, 1, 1),
+            cluster=self.cluster_shape,
+            smem=cute.Int64(utils.get_smem_capacity_in_bytes("sm_100")),
+            stream=stream,
+            use_pdl=True,
+        )
+
+    @cute.experimental.kernel
+    def kernel(
+        self, mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, a_map: cutlass.Int64,
+        peers: cute.Tensor, parity: cutlass.Int32, rank: cutlass.Int32,
+        capacity: cutlass.Int32,
+    ):  # fmt: skip
+        stages = self.num_ab_stage
+        ab_dtype = mA.element_type
+        majors = (utils.LayoutEnum.from_tensor(t).mma_major_mode() for t in (mA, mB))
+        tiled_mma = sm100_utils.make_trivial_tiled_mma(
+            ab_dtype, ab_dtype, *majors, self.acc_dtype, self.cta_group,
+            self.mma_tiler_mn,
+        )  # fmt: skip
+
+        mnk_tiler = (self.mma_tiler_mn[0], self.mma_tiler_mn[1], self.cta_k)
+        block_idx = cute.arch.block_idx()
+        first = block_idx[0]
+        n_idx, l_idx = block_idx[1], block_idx[2]
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        m_tiles = cute.ceil_div(cute.size(mC, mode=[0]), self.cta_m)
+        count = (m_tiles - first + self.ctas - 1) // self.ctas  # this CTA's tiles
+
+        shape = (tiled_mma, mnk_tiler, ab_dtype, stages)
+        sA = _smem(ab_dtype, None, 1024, sm100_utils.make_smem_layout_a(*shape))
+        sB = _smem(ab_dtype, None, 1024, sm100_utils.make_smem_layout_b(*shape))
+        acc_layout = cute_ext.make_tmem_layout_acc(
+            tiled_mma, self.mma_tiler_mn, acc_stage=self.ACC_STAGES
+        )
+        bar_full = _smem(cutlass.Int64, stages, 8).iterator
+        bar_empty = _smem(cutlass.Int64, stages, 8).iterator
+        acc_full = _smem(cutlass.Int64, self.ACC_STAGES, 8).iterator
+        acc_empty = _smem(cutlass.Int64, self.ACC_STAGES, 8).iterator
+        bar_tmem_alloc = _smem(cutlass.Int64, 1, 8).iterator
+        tmem_base_ptr = _smem(cutlass.Int32, 1, 4).iterator
+
+        if warp_idx == 0:
+            with cute.arch.elect_one():
+                for i in range(stages):
+                    cute.arch.mbarrier_init(bar_full + i, 2)
+                    cute.arch.mbarrier_init(bar_empty + i, 1)
+                for i in range(self.ACC_STAGES):
+                    cute.arch.mbarrier_init(acc_full + i, 1)
+                    cute.arch.mbarrier_init(acc_empty + i, self.epilog_threads)
+                cute.arch.mbarrier_init(bar_tmem_alloc, 160)
+
+        cute.arch.mbarrier_init_fence()
+        cute.arch.barrier()
+
+        k_tile_count = cute.size(mA, mode=[1]) // self.cta_k
+
+        # Warp 3 is idle; warps 4-7 run the epilogue and the peer stores.
+        if warp_idx == 0:
+            self.weight_tiles(
+                bar_full, bar_empty, sA, a_map, first, count, k_tile_count
+            )
+        elif warp_idx == 1:
+            b_tile = cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx))
+            b_map = cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B")
+            self.activation_tiles(
+                bar_full, bar_empty, b_tile, sB, b_map, count, k_tile_count
+            )
+        elif warp_idx == 2:
+            k_blocks = self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2])
+            self.mma_tiles(
+                bar_full, bar_empty, acc_full, acc_empty, bar_tmem_alloc, tiled_mma,
+                sA, sB, tmem_base_ptr, acc_layout, k_blocks, count, k_tile_count,
+            )  # fmt: skip
+        elif warp_idx >= 4:
+            epi_tid = cute.arch.thread_idx()[0] - 128
+            self.epilog_tiles(
+                acc_full, acc_empty, bar_tmem_alloc, tmem_base_ptr, acc_layout, mC,
+                first, n_idx, l_idx, count, epi_tid, peers, parity, rank, capacity,
+            )  # fmt: skip
+
+    @cute.experimental.jit
+    def weight_tiles(
+        self, bar_full, bar_empty, s_tile: cute.Tensor, a_map: cutlass.Int64,
+        first: cutlass.Int32, count: cutlass.Int32, k_tile_count: cutlass.Int32,
+    ):  # fmt: skip
+        """A (the weights) for every tile, one stage ring, before the PDL wait."""
+        stages = self.num_ab_stage
+        stage_bytes = cute.size_in_bytes(
+            s_tile.element_type, cute.slice_(s_tile.layout, (None, None, None, 0))
+        )
+        _acquire_tensor_map(a_map)
+        empty_phase = cutlass.Int32(1)
+        total = count * k_tile_count
+        for step in cutlass.range(total, unroll=1):
+            stage = step % stages
+            row0 = (first + (step // k_tile_count) * self.ctas) * self.cta_m
+            k0 = (step % k_tile_count) * self.cta_k
+            cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive_and_expect_tx(bar_full + stage, stage_bytes)
+            with cute.arch.elect_one():
+                tile = s_tile[None, None, None, stage].iterator
+                for atom in cutlass.range_constexpr(self.cta_k // ATOM_K):
+                    box, mbar = tile + atom * self.cta_m * ATOM_K, bar_full + stage
+                    _tma_load_evict_first(box, mbar, a_map, k0 + atom * ATOM_K, row0)
+            if stage == stages - 1:
+                empty_phase = empty_phase ^ 1
+        cute.arch.griddepcontrol_launch_dependents()
+        self.drain(bar_empty, empty_phase, total)
+
+    @cute.experimental.jit
+    def activation_tiles(
+        self, bar_full, bar_empty, g_tile: cute.Tensor, s_tile: cute.Tensor,
+        cta_v_map: cute.Layout, count: cutlass.Int32, k_tile_count: cutlass.Int32,
+    ):  # fmt: skip
+        """B (the activations, the same rows for every tile) into each stage, after the
+        PDL wait."""
+        stages = self.num_ab_stage
+        stage_bytes = cute.size_in_bytes(
+            s_tile.element_type, cute.slice_(s_tile.layout, (None, None, None, 0))
+        )
+        cute.arch.griddepcontrol_wait()
+        empty_phase = cutlass.Int32(1)
+        total = count * k_tile_count
+        for step in cutlass.range(total, unroll=1):
+            stage = step % stages
+            cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive_and_expect_tx(bar_full + stage, stage_bytes)
+            cute_ext.tma_load(
+                g_tile[None, None, step % k_tile_count],
+                s_tile[None, None, None, stage],
+                (bar_full + stage).value,
+                cta_v_map=cta_v_map,
+                tma_operation_type=cute_ext.OperationTypeEnum.SM90_TMA_LOAD,
+                update_expect_tx=False,
+            )
+            if stage == stages - 1:
+                empty_phase = empty_phase ^ 1
+        self.drain(bar_empty, empty_phase, total)
+
+    @cute.experimental.jit
+    def mma_tiles(
+        self, bar_full, bar_empty, acc_full, acc_empty, bar_tmem_alloc,
+        tiled_mma: cute.TiledMma, sA: cute.Tensor, sB: cute.Tensor, tmem_base_ptr,
+        acc_layout: cutlass.Constexpr, mma_inst_tile_k: cutlass.Constexpr,
+        count: cutlass.Int32, k_tile_count: cutlass.Int32,
+    ):  # fmt: skip
+        num_tmem_cols = 256
+        cute.arch.alloc_tmem(num_tmem_cols, tmem_base_ptr, is_two_cta=False)
+        _fence_tcgen05(before=True)
+        cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
+
+        tmem_ptr = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr)
+        accumulators = cute.make_tensor(tmem_ptr, acc_layout)
+        mma_atom = cute.make_mma_atom(tiled_mma.op)
+        full_phase = cutlass.Int32(0)
+        step = cutlass.Int32(0)
+        for i in cutlass.range(count, unroll=1):
+            buf = i % self.ACC_STAGES
+            if i >= self.ACC_STAGES:  # the epilogue has read this buffer's last tile
+                cute.arch.mbarrier_wait(acc_empty + buf, (i // self.ACC_STAGES - 1) % 2)
+                _fence_tcgen05()
+            accumulator = accumulators[None, None, None, buf]
+            for k_tile in cutlass.range(k_tile_count, unroll=1):
+                stage = step % self.num_ab_stage
+                cute.arch.mbarrier_wait(bar_full + stage, full_phase)
+                _fence_tcgen05()
+                for k_block in range(mma_inst_tile_k):
+                    accumulate = k_tile != 0 if k_block == 0 else True
+                    mma_atom.set(tcgen05.Field.ACCUMULATE, accumulate)
+                    cute_ext.dot(
+                        mma_atom,
+                        cute.append_ones(sA[None, None, k_block, stage], up_to_rank=3),
+                        cute.append_ones(sB[None, None, k_block, stage], up_to_rank=3),
+                        accumulator,
+                    )
+                with cute.arch.elect_one():
+                    tcgen05.commit(bar_empty + stage, None, self.cta_group)
+                if stage == self.num_ab_stage - 1:
+                    full_phase = full_phase ^ 1
+                step = step + 1
+            with cute.arch.elect_one():
+                tcgen05.commit(acc_full + buf, None, self.cta_group)
+
+        cute.arch.mbarrier_wait(bar_tmem_alloc, 0)  # the release lands in phase 1
+        cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        cute.arch.mbarrier_wait(bar_tmem_alloc, 1)
+        _fence_tcgen05()
+        cute.arch.dealloc_tmem(tmem_ptr, num_tmem_cols, is_two_cta=False)
+
+    @cute.experimental.jit
+    def epilog_tiles(
+        self, acc_full, acc_empty, bar_tmem_alloc, tmem_base_ptr,
+        acc_layout: cutlass.Constexpr, mC: cute.Tensor, first: cutlass.Int32,
+        n_idx: cutlass.Int32, l_idx: cutlass.Int32, count: cutlass.Int32,
+        epi_tid: cutlass.Int32, peers: cute.Tensor, parity: cutlass.Int32,
+        rank: cutlass.Int32, capacity: cutlass.Int32,
+    ):  # fmt: skip
+        """Per tile: TMEM -> registers, release the buffer, store the rows, peer-push
+        them (``push_rows``)."""
+        cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
+        _fence_tcgen05()
+
+        c_dtype = mC.element_type
+        d_layout = utils.LayoutEnum.from_tensor(mC)
+        accumulators = cute.make_tensor(
+            cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr), acc_layout
+        )
+        epi_tile = (self.cta_m, self.cta_n)
+        acc_view0 = accumulators[((None, None), 0, 0, 0)]
+        load_op = sm100_utils.get_tmem_load_op(
+            (self.cta_m, self.cta_n, self.cta_k), d_layout, c_dtype, self.acc_dtype,
+            epi_tile, False,
+        )  # fmt: skip
+        tiled_copy_t2r = cute.nvgpu.tcgen05.make_tmem_copy(load_op, acc_view0)
+        gD0 = cute.local_tile(mC, epi_tile, (first, n_idx, l_idx))
+        rmem_layout = cute_ext.make_t2r_rmem_layout(
+            tiled_copy_t2r, cute.flat_divide(gD0, epi_tile), epi_tid
+        )
+        rmem = cute.AddressSpace.rmem
+        rAcc = cute_ext.allocate(self.acc_dtype, rmem, rmem_layout, alignment=32)
+        rD = cute_ext.allocate(c_dtype, rmem, rmem_layout, alignment=32)
+        thr_t2r = tiled_copy_t2r.get_slice(epi_tid)
+
+        for i in cutlass.range(count, unroll=1):
+            buf = i % self.ACC_STAGES
+            tile = first + i * self.ctas
+            cute.arch.mbarrier_wait(acc_full + buf, (i // self.ACC_STAGES) % 2)
+            _fence_tcgen05()
+            acc_view = accumulators[((None, None), 0, 0, buf)]
+            cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
+            # Make tcgen05.ld visible before the buffer's release and RMEM use.
+            cute.arch.fence_view_async_tmem_load()
+            _fence_tcgen05(before=True)
+            cute.arch.mbarrier_arrive(acc_empty + buf)
+            gD = cute.flat_divide(
+                cute.local_tile(mC, epi_tile, (tile, n_idx, l_idx)), epi_tile
+            )
+            rD.store(rAcc.load().to(c_dtype))
+            cute_ext.partition_and_copy(thr_t2r, rD, gD[None, None, 0, 0])
+            self.push_rows(mC, tile, n_idx, epi_tid, peers, parity, rank, capacity)
+
+        _fence_tcgen05(before=True)
+        cute.arch.mbarrier_arrive(bar_tmem_alloc)  # TMEM may be freed

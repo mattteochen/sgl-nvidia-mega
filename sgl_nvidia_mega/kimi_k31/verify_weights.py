@@ -52,6 +52,9 @@ class WeightModel:
                         apply_hadamard=False,
                         wk=linear(a[7]),
                         k_norm=NS(weight=a[8], bias=a[9], variance_epsilon=sc[6]),
+                        index_topk=int(
+                            sc[7]
+                        ),  # SGLang's Indexer.index_topk (the host binding)
                     ),
                 )
             else:

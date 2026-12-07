@@ -42,6 +42,9 @@ class IndexProjection:
         self.gate = row_buffer(
             scratch, "index_projection.gate", rows, (32,), torch.bfloat16, device
         )
+        # Sparse verify's query front (dsa/verify.py _enable_qf): the first of the in-projection's 32 head-gate
+        # columns, which then replace prepare_gate's GEMM (the same BF16 GEMM rounding point); None: ``gate``.
+        self.gate_col = None
 
     def prepare_gate(self, hidden):
         torch.mm(hidden, self.weights.gate.T, out=self.gate)
@@ -55,7 +58,12 @@ class IndexProjection:
         w = self.weights
         normalized = rmsnorm(projected[:, :1536], w.query_norm, w.epsilon)
         torch.mm(normalized, w.query.T, out=self.query.view(-1, 4096))
-        return indexer_q_quant_head_gate(self.query, self.gate, 128**-0.5)
+        gate = self.gate
+        if (
+            self.gate_col is not None
+        ):  # a padded row stride, which the head-gate kernel takes
+            gate = projected[:, self.gate_col : self.gate_col + 32]
+        return indexer_q_quant_head_gate(self.query, gate, 128**-0.5)
 
     def run(self, hidden, projected):
         self.prepare_gate(hidden)

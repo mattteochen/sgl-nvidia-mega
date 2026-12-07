@@ -55,9 +55,17 @@ SGLANG_MIRRORS = {
     # one workspace(...) lookup, then ws.handle.barrier(channel=0), then the launch
     "kernels/ops/communication/sp_collective_gemm.py:matmul_reduce_scatter": "eee82831fa289a66",
     # imports matmul_reduce_scatter from its module at call time (so the wrapped function is the one called)
-    "srt/layers/layernorm_sp.py:row_parallel_gbar_matmul": "eb12fef27a69d7a4",
+    # sgl-project/sglang#52182 adds an SM90-only token floor (attribute set only with the Hopper kernels).
+    "srt/layers/layernorm_sp.py:row_parallel_gbar_matmul": (
+        "eb12fef27a69d7a4",
+        "ed0d69d1ad2a2fae",
+    ),
     # one call per model forward; every decoder layer's only reduce-scatter call is its o_proj, after its qkv all-gather
-    "srt/models/muse_spark.py:MuseSpark1xModel.forward": "5a17d5920ad718b9",
+    # sgl-project/sglang#52182 adds an SM90-only norm and last-layer tail; bf16 taps are returned as before.
+    "srt/models/muse_spark.py:MuseSpark1xModel.forward": (
+        "5a17d5920ad718b9",
+        "c21c1ab2e240f10a",
+    ),
 }
 
 

@@ -39,6 +39,7 @@ SYMBOL = "dsv41_lm_head_stream"
 NVRTC_OPTIONS = ("-std=c++17", "-default-device")
 
 MAX_ROWS = 8  # one MMA's 8 columns
+WIDE_MAX_ROWS = 48  # bs 2-8 verify widths via FlashInfer MXFP8 reusing the same weight
 BLOCK = 32  # columns a scale
 TILE = 16  # weight rows a warp
 CHUNK = 128  # columns of a row a warp step reads (4 lanes x 32)
@@ -295,6 +296,39 @@ def matmul(
     """``x @ dequantize(q).T`` in BF16 for BF16 ``x`` [1-8, K]."""
     n, k = q.shape
     return _run(x, q.codes, q.scales, n, k, True, out, xload)
+
+
+def precompile_wide(
+    q: Mxfp8Weight, rows: tuple[int, ...] = (12, 18, 24, 36, 48)
+) -> None:
+    """Warm up FlashInfer CuTe-DSL kernels for wide rows before CUDA graph capture."""
+    if not q.codes.is_cuda:
+        return
+    _, k = q.shape
+    for m in rows:
+        x = torch.zeros((m, k), dtype=torch.bfloat16, device=q.codes.device)
+        matmul_wide(x, q)
+
+
+def matmul_wide(x: torch.Tensor, q: Mxfp8Weight) -> torch.Tensor:
+    """MXFP8 shard matmul for 9-48 rows reusing the 128x4 swizzled Mxfp8Weight."""
+    from flashinfer import SfLayout, mm_mxfp8, mxfp8_quantize
+
+    xq, xsf = mxfp8_quantize(
+        x,
+        is_sf_swizzled_layout=True,
+        alignment=32,
+        backend="cute-dsl",
+        sf_swizzle_layout=SfLayout.layout_128x4,
+    )
+    return mm_mxfp8(
+        xq,
+        q.codes.T,
+        xsf,
+        q.scales,
+        out_dtype=torch.bfloat16,
+        backend="cute-dsl",
+    )
 
 
 def matmul_bf16(

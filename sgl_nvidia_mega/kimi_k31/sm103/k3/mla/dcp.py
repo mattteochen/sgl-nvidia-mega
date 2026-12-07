@@ -23,6 +23,8 @@ import torch.distributed._symmetric_memory as symm_mem
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream
 
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
+
 from ..common.host import fake
 from ..common.primitives import (
     alloc,
@@ -255,6 +257,7 @@ class DcpValue:
 
 
 @cache
+@compile_factory
 def compile_value(heads, size, batch, cap, uv, pitch, device, sms=148, q=1):
     """DcpValue of one batch (``q`` rows per request); ``uv``: the (shape, stride,
     dtype) of W_UV, ``pitch``: the projected rows' (the gate follows the 2112 query /
@@ -272,7 +275,7 @@ def compile_value(heads, size, batch, cap, uv, pitch, device, sms=148, q=1):
     args: tuple = (rows, rows_lse, lens, box, lbox, peers, peers, mailbox, w_uv)
     args += (gate, lens, output, Int32(0), Int32(0), make_fake_stream())
     with torch.accelerator.device_index(device):
-        return cute.compile(DcpValue(heads, size, batch, sms, q), *args)
+        return cached_compile(DcpValue(heads, size, batch, sms, q), *args)
 
 
 _WORKSPACE: dict[tuple[torch.device, int], torch.Tensor] = {}

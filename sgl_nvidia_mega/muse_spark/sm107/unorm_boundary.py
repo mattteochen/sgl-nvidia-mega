@@ -52,9 +52,11 @@ SGLANG_MIRRORS = {
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.jit_kernel_kwargs": "f3ddcac4283845af",
     # the launcher whose kernel ops/unorm.py reproduces (csrc/unorm*.cuh; the kernel source is listed in NOTICE).
     # SGLang cf6133a, then 306ccf6: cf6133a reads the cluster capability through current_arch().
+    # sgl-project/sglang#52182 retunes the launch on SM90 only.
     "kernels/ops/layernorm/muse_spark_norm_residual_jit.py:fused_norm_residual": (
         "975cd488a7dc2b2a",
         "2c23bbac7ad02b49",
+        "9faaa0590d447a05",
     ),
 }
 

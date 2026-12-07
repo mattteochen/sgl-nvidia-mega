@@ -14,10 +14,11 @@ from functools import cache
 from typing import Any
 
 import cutlass
-import cutlass.cute as cute
 import torch
 import torch.distributed._symmetric_memory as symm_mem
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ..common.host import dynamic_fake, dynamic_view, fake, stream, to_cute
 from ..common.policy import batch_table
@@ -90,6 +91,7 @@ def producer(k, batch, tp, mla, twoshot=False, kind=None):
 
 
 @cache
+@compile_factory
 def compile_oproj(
     kind,
     k,
@@ -113,7 +115,7 @@ def compile_oproj(
     if kind.startswith("producer"):  # producer_mma / producer_umma: engine A/B
         kernel = producer(k, batch, tp, mla, twoshot, kind[9:] or None)
         tail = (recv, peers, slot) if twoshot else (box, mc, slot)
-        return cute.compile(kernel, x, w, *tail, make_fake_stream())
+        return cached_compile(kernel, x, w, *tail, make_fake_stream())
     row, weight = dynamic_fake(2), fake((7168,), (1,))
     xmoe = fake((1, 4, 7168), (4 * 7168, 7168, 1)) if front else None
     hints = fake((224,), (1,), torch.int32) if front else None
@@ -129,9 +131,9 @@ def compile_oproj(
             **options,
         )
         extra = (recv, mc, slot) if twoshot else ()
-        return cute.compile(kernel, box, *rows, *extra, make_fake_stream())
+        return cached_compile(kernel, box, *rows, *extra, make_fake_stream())
     kernel = OprojFused(nb, has_delta=has_delta)
-    return cute.compile(kernel, x, w, box, mc, slot, *rows, make_fake_stream())
+    return cached_compile(kernel, x, w, box, mc, slot, *rows, make_fake_stream())
 
 
 class PreparedOproj:

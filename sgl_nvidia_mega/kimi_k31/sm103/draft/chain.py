@@ -27,11 +27,12 @@ from functools import cache
 from typing import Callable, Optional
 
 import cutlass
-import cutlass.cute as cute
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ..k3.common.host import (
     architecture,
@@ -135,6 +136,11 @@ class DraftKV:
     ctx_len: int
     window_slots: torch.Tensor  # [B, ctx_len + rows] int32: context, then the block
     block_slots: torch.Tensor  # [B, rows] int32: where the block's own rows go
+    # Head-space window cache (hscore.DraftHeadCoreR): per layer [rings, R, 64 + heads x 256] BF16,
+    # one ring per request (the head row of position p at [ring, p % R]), and this batch's ring
+    # per request (int32, its req_pool_idx).
+    hpool: Optional[list] = None
+    ring_ids: Optional[torch.Tensor] = None
 
 
 def device_ranges(*roots, depth=10, skip=()):
@@ -243,6 +249,7 @@ class DraftComm:
 
 
 @cache
+@compile_factory
 def compile_fused(
     k, silu, tokens, tp, deadline_ns=0, has_delta=True, permuted=False, delay_ns=0
 ):
@@ -262,25 +269,27 @@ def compile_fused(
         permuted=permuted,
         delay_ns=delay_ns,
     )
-    return cute.compile(
+    return cached_compile(
         kernel, x, w, box, mc, slot, delta, base, *rows, make_fake_stream()
     )
 
 
 @cache
+@compile_factory
 def compile_conv(arch):
     base = fake((2 * TAPS, HIDDEN), (HIDDEN, 1), torch.float32)
     args = (dynamic_fake(2), dynamic_fake(2), base, dynamic_fake(2))
-    return cute.compile(
+    return cached_compile(
         ConvPrepare(), *args, make_fake_stream(), options=f"--gpu-arch={arch}"
     )
 
 
 @cache
+@compile_factory
 def compile_norm(arch):
     args = (dynamic_fake(2), fake((HIDDEN,), (1,)), dynamic_fake(2), dynamic_fake(2))
     args += (cutlass.Float32(1e-6),)
-    return cute.compile(
+    return cached_compile(
         RowNorm(), *args, make_fake_stream(), options=f"--gpu-arch={arch}"
     )
 
@@ -465,7 +474,7 @@ class DraftChain:
         self.norm(*views, stream(self.device))
         return self.sums
 
-    def _attention(self, i, layer, positions, kv, slots, core, mark):
+    def _attention(self, i, layer, positions, kv, slots, core, window, mark):
         if layer.attention is None:
             layer.attention = DraftAttention(
                 layer.weights,
@@ -475,6 +484,30 @@ class DraftChain:
             )
         pool = kv.pool[i]
         cache = pool.view(-1, 1, pool.shape[-1]) if pool.dim() == 2 else pool
+        if window is not None and kv.hpool is not None:
+            return layer.attention.run_head(
+                self.x_attn,
+                positions,
+                self.cos_sin,
+                cache,
+                slots,
+                window(i),
+                kv.hpool[i],
+                kv.ring_ids,
+                self.value,
+                mark,
+            )
+        if window is not None:
+            return layer.attention.run_fused(
+                self.x_attn,
+                positions,
+                self.cos_sin,
+                cache,
+                slots,
+                window(i),
+                self.value,
+                mark,
+            )
         return layer.attention.run(
             self.x_attn,
             positions,
@@ -496,6 +529,7 @@ class DraftChain:
         *,
         attn: Optional[Callable] = None,
         core: Optional[Callable] = None,
+        window: Optional[Callable] = None,
         taps: Optional[dict] = None,
         stamp: Optional[Callable] = None,
         fine_stamps: bool = False,
@@ -506,7 +540,9 @@ class DraftChain:
         conv-prepared attention input [tokens, 7168] to the W_UV output [tokens, 768].
         M1b: ``core(layer, query_fp8 [tokens, heads, 576], latent [tokens, heads, 512])``
         is the attention core; the block rows' KV goes to ``kv.pool[layer]`` at
-        ``kv.block_slots``."""
+        ``kv.block_slots``. ``window(layer)`` (M1b): the core's SWA window list and BMM
+        scales, (indices, counts, bmm1, bmm2); given, the whole sublayer runs as one
+        DraftMlaAttention launch instead of query -> ``core`` -> value."""
         if (attn is None) == (core is None):
             raise ValueError("pass exactly one of attn (M1a) and core (M1b)")
         if core is not None:
@@ -544,7 +580,9 @@ class DraftChain:
             if core is None:
                 value = attn(i, self.x_attn)
             else:
-                value = self._attention(i, layer, positions, kv, slots, core, fine(i))
+                value = self._attention(
+                    i, layer, positions, kv, slots, core, window, fine(i)
+                )
             if value.shape != (self.shapes.tokens, self.shapes.heads * 128):
                 raise ValueError(f"attn output {tuple(value.shape)}")
             if not value.is_contiguous():

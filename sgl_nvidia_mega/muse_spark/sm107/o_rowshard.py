@@ -110,7 +110,11 @@ SGLANG_READS = {
 # The SGLang code this component reproduces: the o_proj sequence-parallel GEMM + reduce-scatter it replaces (padded
 # rows, the [padded / tp, hidden] result) and the stream ordering of the cuBLAS all-gather + GEMM its pulls follow
 SGLANG_MIRRORS = {
-    "srt/layers/layernorm_sp.py:row_parallel_gbar_matmul": "eb12fef27a69d7a4",
+    # sgl-project/sglang#52182 adds an SM90-only token floor (attribute set only with the Hopper kernels).
+    "srt/layers/layernorm_sp.py:row_parallel_gbar_matmul": (
+        "eb12fef27a69d7a4",
+        "ed0d69d1ad2a2fae",
+    ),
     "kernels/ops/communication/sp_collective_gemm.py:matmul_reduce_scatter": "eee82831fa289a66",
     "kernels/ops/communication/sp_collective_gemm.py:_all_gather_matmul_cublas": "225a7f48ac42cf29",
 }

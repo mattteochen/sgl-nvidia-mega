@@ -73,7 +73,11 @@ SGLANG_READS = {
 # recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
     # the stock dispatch the wrapper reproduces before it swaps the algorithm (its hier / ring choices are ROCm's)
-    "srt/distributed/device_communicators/custom_all_reduce_v2.py:CustomAllReduceV2.custom_all_reduce": "a10d0b9bb845cf6d",
+    # sgl-project/sglang#54285 adds an inbox all-reduce that only AMD gfx1250 builds.
+    "srt/distributed/device_communicators/custom_all_reduce_v2.py:CustomAllReduceV2.custom_all_reduce": (
+        "a10d0b9bb845cf6d",
+        "488967300fa9ddd3",
+    ),
 }
 
 

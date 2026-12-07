@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# compile_push_projection's SplitKPushGemm build is adapted from vLLM (https://github.com/vllm-project/vllm),
+# vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/gemm/splitk.py at f4c96184,
+# Apache License 2.0, Copyright contributors to the vLLM project. Changed: compiled through this
+# file's code-only cache with this package's fake tensors and stream.
 """Split-K projection on the FlashInfer CuTe core vendored in ``splitk.py`` (with an
 evict_first weight TMA; policies map padded rows to (M tile, N tile, split K,
 stages); attention owns live slot masks)."""
@@ -13,10 +18,15 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
+from sgl_nvidia_mega.common.cute_cache import (
+    cached_experimental_compile,
+    compile_factory,
+)
+
 from ..common.host import architecture
 from ..common.host import stream as current_stream
 from ..common.host import tensor_maps, to_cute
-from .splitk import SplitKGemm, SplitKTactic
+from .splitk import PersistentPushGemm, SplitKGemm, SplitKPushGemm, SplitKTactic
 
 
 def matrix_view(tensor, *, output=False):
@@ -68,22 +78,30 @@ def _gb300_tactic(kind, batch):
 # stages change) and faster: MLA B8 (64, 8, 4, 8) 188 CTAs -> (128, 8, 4, 6) 96 CTAs; KDA B8
 # (128, 8, 2, 6) 52 CTAs -> (64, 8, 2, 12) 102 CTAs.
 # MLA rows: 3008 where the in-proj carries
-# the index-K rows (kimi_k31 spec / dsa_spec pass ``pitch``); 2880 on the K3.1 verify path (verify_spec leaves
-# build_resources' default ``packed_mla_pitch``: [qkv-a | gate], index-K is separate).
-# 2880 shares 3008's split K (bitwise by construction); its time is projected from 3008, not measured.
+# the index-K rows (kimi_k31 spec / dsa_spec pass ``pitch``); 3040 on the K3.1 verify path, whose host packs
+# [qkv-a | gate | index-K | head gate] (verify_spec passes the packed pitch; dsa/verify.py's query front); 2880 where
+# the verify projection is [qkv-a | gate] only.
+# 2880 and 3040 share 3008's split K (bitwise by construction: each output column's FP32 chain depends only on the
+# split, so 3040's first 2880 columns equal 2880's); their times are projected from 3008, not measured.
 SM103_TP16_TACTICS = {
     ("mla", 3008, 8): (128, 8, 4, 6),
     ("mla", 2880, 8): (128, 8, 4, 6),
+    ("mla", 3040, 8): (128, 8, 4, 6),
     ("kda", 3208, 8): (64, 8, 2, 12),
 }
 # GB300 (SM103) TP8 overrides keyed by (kind, per-rank rows, batch rows) for the Q8 Breq 3/5/6/7 widths, from a TP8
 # projection sweep (cold L2, the projection kernel gate): the N8 fallback rereads the weights per 8 rows
-# and was 2.2-4.2x slower. Not bitwise vs the fallback (split K differs).
+# and was 2.2-4.2x slower. Not bitwise vs the fallback (split K differs). 3808 (the verify host's
+# [qkv-a | gate | index-K | head gate]) mirrors 3648: same split K, so its first 3648 columns equal 3648's; unmeasured.
 SM103_TP8_TACTICS = {
     ("mla", 3648, 24): (64, 24, 2, 9),
     ("mla", 3648, 40): (64, 40, 2, 8),
     ("mla", 3648, 48): (64, 48, 2, 7),
     ("mla", 3648, 56): (64, 56, 2, 7),
+    ("mla", 3808, 24): (64, 24, 2, 9),
+    ("mla", 3808, 40): (64, 40, 2, 8),
+    ("mla", 3808, 48): (64, 48, 2, 7),
+    ("mla", 3808, 56): (64, 56, 2, 7),
     ("kda", 6288, 24): (64, 24, 1, 10),
     ("kda", 6288, 40): (64, 40, 1, 8),
     ("kda", 6288, 48): (64, 48, 1, 8),
@@ -129,6 +147,7 @@ def projection_tactic(kind, batch, device, rows=None):
 
 
 @cache
+@compile_factory
 def compile_projection(tactic, output_dtype, arch):
     """Code-only cache; weights, descriptors and activation pointers stay private."""
 
@@ -141,6 +160,29 @@ def compile_projection(tactic, output_dtype, arch):
     split = SplitKTactic(*tactic)
     kernel = SplitKGemm(tactic=split)
     args = (fake(1), fake(1), y, y, cutlass.Int64(0), make_fake_stream())
+    return cached_experimental_compile(kernel, *args, options=f"--gpu-arch={arch}")
+
+
+@cache
+def compile_push_projection(tactic, arch, tp, ctas=0):
+    """``SplitKPushGemm`` (BF16 rows, also peer-stored into the MoE tail's RS mailboxes);
+    args (w, x, y, a_map, peers [tp] Int64, parity, rank, capacity). Ported from vLLM
+    f4c96184. ``ctas`` > 0: ``PersistentPushGemm`` on that many CTAs."""
+
+    def fake(stride):
+        shape = tuple(cute.sym_int() for _ in range(3))
+        return make_fake_tensor(cutlass.BFloat16, shape, stride, assumed_align=16)
+
+    w, x = fake((cute.sym_int(64), 1, 0)), fake((cute.sym_int(64), 1, 0))
+    y = fake((1, cute.sym_int(64), 0))
+    peers = make_fake_tensor(cutlass.Int64, (tp,), (1,), assumed_align=16)
+    kernel = (
+        PersistentPushGemm(tactic=SplitKTactic(*tactic), tp=tp, ctas=ctas)
+        if ctas
+        else SplitKPushGemm(tactic=SplitKTactic(*tactic), tp=tp)
+    )
+    i32 = cutlass.Int32(0)
+    args = (w, x, y, cutlass.Int64(0), peers, i32, i32, i32, make_fake_stream())
     return cute.experimental.compile(kernel, *args, options=f"--gpu-arch={arch}")
 
 
@@ -205,4 +247,38 @@ class PreparedProjection:
             )
         code, extra = self.kernels[b], self.extra[b]
         code(self.weight_view, matrix_view(x), y, y, *extra, stream)
+        return out
+
+    def pushable(self, batch):
+        """Whether ``batch``'s tactic has the peer-storing variant: split 1, BF16 rows."""
+        return self.output_dtype == torch.bfloat16 and self.policies[batch][2] == 1
+
+    def push_kernel(self, batch, tp, sms=None):
+        """The peer-storing variant of ``batch``'s tactic (``pushable``). ``sms``: the SMs
+        free for it while it runs; when fewer than its output tiles, the tiles go to that
+        many persistent CTAs instead of running in waves (``PersistentPushGemm``)."""
+        if not self.pushable(batch):
+            raise ValueError(f"push projection: B{batch} tactic {self.policies[batch]}")
+        tactic = self.policies[batch]
+        ctas = self.persistent_ctas(batch, sms)
+        arch = architecture(self.device)
+        with torch.accelerator.device_index(self.device.index):
+            code = compile_push_projection(tactic, arch, tp, ctas)
+            return code, self.weight_map(tactic[0])
+
+    def persistent_ctas(self, batch, sms):
+        """``push_kernel``'s persistent CTA count for ``sms`` free SMs, 0 for one CTA per tile."""
+        tiles = -(-self.weight.shape[0] // self.policies[batch][0])
+        return sms if sms is not None and 1 <= sms < tiles else 0
+
+    def run_push(self, code, x, out, peers, parity, rank, capacity):
+        """``run`` whose rows are also peer-stored (contiguous [B, 7168] rows)."""
+        if out.stride(0) != 7168 or out.shape[1] != 7168 or out.stride(1) != 1:
+            shape = (tuple(out.shape), out.stride())
+            raise ValueError(f"push projection output {shape}")
+        kernel, extra = code
+        y = matrix_view(out, output=True)
+        stream = current_stream(self.device)
+        args = (self.weight_view, matrix_view(x), y, *extra, peers, parity, rank)
+        kernel(*args, capacity, stream)
         return out

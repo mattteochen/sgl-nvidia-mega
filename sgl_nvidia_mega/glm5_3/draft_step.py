@@ -168,6 +168,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#46784: the eh projection moved into
         # _project_with_target_hidden (same code)
         "c779de58258cf814",
+        # sgl-project/sglang#55787: target_model_quantization replaces the
+        # launch-context read inside the NPU-only branch; CUDA is unchanged
+        "70970885594d0d0e",
     ),
     # before and after sgl-project/sglang#43449, whose lines run only with
     # --enable-return-aux-hidden-states, which turns speculative decoding off
@@ -186,6 +189,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#48414: a deferred target-verify gather (a target verify
         # only)
         "835923a6dc3f1a84",
+        # sgl-project/sglang#53969 and #53970: a logit scale of 1.0 skips its multiply
+        # (bitwise the same) and a megakernel verify lm_head (a target verify only)
+        "4eaae8f154f3849c",
     ),
 }
 

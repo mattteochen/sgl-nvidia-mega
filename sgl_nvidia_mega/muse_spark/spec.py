@@ -80,12 +80,14 @@ def serves_this_step() -> bool:
 ISAS = frozenset({"sm_103"})
 
 # The opt-in components (components.register_all installs them as SGLang hooks at plugin load, each behind its own
-# MUSE_VR_* switch) come in two sets, by the GPU architectures each is built for. muse_spark/components is the GB300 set;
+# MUSE_VR_* switch) come in sets, by the GPU architectures each is built for. muse_spark/components is the GB300 set;
 # Rubin runs it as well, next to the Rubin set, since its kernels come from the Rubin line. muse_spark/sm107 is the Rubin
-# set: the loader reads the device's architecture once and registers it only on the architectures listed for it here.
+# set and muse_spark/sm103 holds the components built for GB300 only: the loader reads the device's architecture once
+# and registers each of these two only on the architectures listed for it here.
 COMPONENT_ISAS = {
     "components": frozenset({"sm_103", "sm_107"}),
     "sm107": frozenset({"sm_107"}),
+    "sm103": frozenset({"sm_103"}),
 }
 
 REQUIREMENTS = Requirements(

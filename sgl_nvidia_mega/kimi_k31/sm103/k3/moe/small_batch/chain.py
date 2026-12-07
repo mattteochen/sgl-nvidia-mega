@@ -12,10 +12,11 @@ the next AttnRes input."""
 
 import functools
 
-import cutlass.cute as cute
 import torch
 from cutlass import Float32, Float64, Int32, Uint64
 from cutlass.cute.runtime import make_fake_stream
+
+from sgl_nvidia_mega.common.cute_cache import cached_compile, compile_factory
 
 from ...common.host import fake, layout, stream, to_cute
 from ...oproj.prepared import OprojMailbox
@@ -35,11 +36,12 @@ _KERNELS = {
 
 
 @functools.cache
+@compile_factory
 def _compile(kind, specs, device, *args, **kwargs):
     kernel, scalars = _KERNELS[kind]
     operands = [fake(*spec) for spec in specs] + [t(0) for t in scalars]
     with torch.accelerator.device_index(device):
-        return cute.compile(kernel(*args, **kwargs), *operands, make_fake_stream())
+        return cached_compile(kernel(*args, **kwargs), *operands, make_fake_stream())
 
 
 def _launch(kind, tensors, *args, **kwargs):

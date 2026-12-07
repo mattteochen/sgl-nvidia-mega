@@ -22,7 +22,7 @@ def test_rubin_set_lives_in_sm107():
 
 
 def test_gb300_set_stays_in_components():
-    for name in set(components.COMPONENTS) - components.SM107:
+    for name in set(components.COMPONENTS) - components.SM107 - components.SM103:
         assert (MUSE_SPARK / "components" / f"{name}.py").is_file(), name
         assert not (MUSE_SPARK / "sm107" / f"{name}.py").exists(), name
 

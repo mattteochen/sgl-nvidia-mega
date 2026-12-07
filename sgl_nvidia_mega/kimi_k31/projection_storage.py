@@ -11,6 +11,7 @@ from sgl_nvidia_mega.kimi_k31.k3.projection_storage import (
 )
 
 _INDEX_K_ROWS = 128
+_HEAD_GATE_ROWS = 32  # indexer.weights_proj: one logit per index head
 
 
 def index_k_offset(heads: int) -> int:
@@ -21,6 +22,14 @@ def index_k_offset(heads: int) -> int:
 def pitch(heads: int) -> int:
     """Row pitch of the packed [qkv-a | gate | index-K]: 3776 at TP8, 3008 at TP16."""
     return index_k_offset(heads) + _INDEX_K_ROWS
+
+
+def qf_columns(heads: int) -> tuple[int, int, int]:
+    """(index-K column, head-gate column, pitch) of the verify host's packed
+    [qkv-a | gate | index-K | head gate] (indexer.wk, then indexer.weights_proj):
+    (2880, 3008, 3040) at TP16, (3648, 3776, 3808) at TP8."""
+    key = index_k_offset(heads)
+    return key, key + _INDEX_K_ROWS, key + _INDEX_K_ROWS + _HEAD_GATE_ROWS
 
 
 def _layout(heads: int) -> _Layout:

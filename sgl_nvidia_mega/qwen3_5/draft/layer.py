@@ -78,7 +78,12 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/qwen3_5_mtp.py:Qwen3_5ForCausalLMMTP.forward": "95a8ba199326ac1f",
+    "srt/models/qwen3_5_mtp.py:Qwen3_5ForCausalLMMTP.forward": (
+        "95a8ba199326ac1f",
+        # sgl-project/sglang#55787 changes the quantization lookup in the NPU-only
+        # branch; CUDA is unchanged
+        "080301b404e5a2c4",
+    ),
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward": "6473f673a1a0796b",
 }
 

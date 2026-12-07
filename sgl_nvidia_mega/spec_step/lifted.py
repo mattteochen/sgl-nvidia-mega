@@ -50,7 +50,7 @@ SGLANG_READS = {
 # The SGLang function bodies lifted here, by the digest of their code
 # (test/unit/test_contract.py pins them): a change there is ported here
 SGLANG_MIRRORS = {
-    "srt/speculative/eagle_utils.py:_tree_accept": "3b6a2ee820800da5",
+    "srt/speculative/eagle_utils.py:_tree_accept": "4683cd5a140166b7",
 }
 
 logger = logging.getLogger(__name__)
@@ -127,7 +127,7 @@ def _tree_accept(
             vocab_shard,
             local_keys=local_keys,
             temperatures=temperatures,
-            seeds=sampling_info.sampling_seed,
+            seeds=sampling_info.sampling_seeds,
         )
         if sharded_predict is None:
             # A local policy declines before consuming RNG. Rebuild the exact stock
@@ -654,7 +654,7 @@ def _draft_extend_for_decode(
             draft_logits_output.next_token_logits,
             batch.sampling_info.temperatures,
             batch.sampling_info.top_ks,
-            sampling_seed=batch.sampling_info.sampling_seed,
+            sampling_seeds=batch.sampling_info.sampling_seeds,
             positions=batch_result.new_seq_lens,
         )
     elif self.topk == 1 and _is_hip:

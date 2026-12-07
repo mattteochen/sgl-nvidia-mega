@@ -108,16 +108,32 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code (test/unit/test_contract.py
 # recomputes them on the installed SGLang): an engaged layer reproduces the served decoder layer on owned rows.
 SGLANG_MIRRORS = {
-    "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.forward": "51e40503e316c464",
+    # sgl-project/sglang#52182 adds SM90-only row-subset and staged all-gather paths.
+    "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.forward": (
+        "51e40503e316c464",
+        "5988d557633cfd02",
+    ),
     # the attention as served (qkv_proj, gated attention, o_proj), with the output projection's all-reduce skipped
-    "srt/models/muse_spark.py:MuseSpark1xAttention.forward": "68d6e28fc80defe8",
+    # sgl-project/sglang#52182 adds SM90-only fused attention (glue returns None elsewhere).
+    "srt/models/muse_spark.py:MuseSpark1xAttention.forward": (
+        "68d6e28fc80defe8",
+        "b0c79fc5de18b7f3",
+    ),
     # the two boundaries, on the owned rows with the launch configuration SGLang picks for M rows
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "3878afc5a00035cb",
     # pooler, router on the side stream, routed top-8 and the expert call with the prepared input
-    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "04c56c86a0d682b6",
+    # sgl-project/sglang#52182 adds SM90-only SP expert paths and projection slicing.
+    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": (
+        "04c56c86a0d682b6",
+        "2db2074831f3a957",
+    ),
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",
     # unpooler
-    "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": "84d2840940f3c49b",
+    # sgl-project/sglang#52182 adds SM90-only sliced projections (glue returns None elsewhere).
+    "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": (
+        "84d2840940f3c49b",
+        "8a39713dfb4fa56e",
+    ),
     # the front launch's pre-expert norm + per-token NVFP4 quantization. SGLang cf6133a, then 306ccf6: cf6133a adds a
     # fused norm + quantization for static-scale checkpoints; the per-token branch reproduced here is unchanged.
     "srt/layers/muse_spark/muse_spark_fp4_moe.py:MuseSpark1xFp4Experts.prepare_input": (
