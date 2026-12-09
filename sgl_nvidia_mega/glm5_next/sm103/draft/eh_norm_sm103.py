@@ -4,15 +4,12 @@
 
 from __future__ import annotations
 
-import fcntl
-import os
 from pathlib import Path
 from typing import Optional
 
 import torch
-from torch.utils.cpp_extension import load as _load_cpp_ext
 
-from sgl_nvidia_mega.common.jit import cache_dir
+from sgl_nvidia_mega.glm5_next.sm103 import load_sm103_cpp_extension
 
 _THIS_DIR = Path(__file__).resolve().parent
 _EXT = None
@@ -23,50 +20,12 @@ def _load_extension(arch_override: Optional[str] = None):
     global _EXT
     if _EXT is not None:
         return _EXT
-    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "eh_norm_sm103: compile extension outside CUDA-graph capture "
-            "(call prepare_eh_norm_sm103(device) during init)"
-        )
-    if arch_override is not None:
-        arch = arch_override
-        compute = arch.replace("sm_", "compute_")
-    elif torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability()
-        arch = f"sm_{major}{minor}a" if major >= 9 else f"sm_{major}{minor}"
-        compute = (
-            f"compute_{major}{minor}a" if major >= 9 else f"compute_{major}{minor}"
-        )
-    else:
-        arch = "sm_103a"
-        compute = "compute_103a"
-
-    os.environ.setdefault("MAX_JOBS", "8")
-    os.environ.setdefault("CMAKE_BUILD_PARALLEL_LEVEL", "8")
-
-    base = os.environ.get("TORCH_EXTENSIONS_DIR") or str(cache_dir() / "ext_cache")
-    build_dir = str(Path(base) / f"eh_norm_sm103_{arch}")
-    Path(build_dir).mkdir(parents=True, exist_ok=True)
-
-    lock_path = Path(build_dir) / ".build.lock"
-    with open(lock_path, "w") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        try:
-            _EXT = _load_cpp_ext(
-                name="eh_norm_sm103_ext",
-                sources=[str(_THIS_DIR / "eh_norm_sm103.cu")],
-                extra_cflags=["-O3", "-std=c++20"],
-                extra_cuda_cflags=[
-                    "-O3",
-                    "-std=c++20",
-                    f"-gencode=arch={compute},code={arch}",
-                    "--diag-suppress=39,161,174,177,186,940",
-                ],
-                build_directory=build_dir,
-                verbose=False,
-            )
-        finally:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    _EXT = load_sm103_cpp_extension(
+        name="eh_norm_sm103_ext",
+        build_subdir="eh_norm_sm103",
+        sources=[str(_THIS_DIR / "eh_norm_sm103.cu")],
+        arch_override=arch_override,
+    )
     return _EXT
 
 

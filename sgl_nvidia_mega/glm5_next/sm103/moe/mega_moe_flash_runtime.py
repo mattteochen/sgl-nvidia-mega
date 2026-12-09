@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import types
 from typing import Callable, Dict, Optional, Tuple
@@ -22,17 +23,50 @@ SGLANG_READS = {
         "quantize_hidden_states_fp4",
     ),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
-    "srt/layers/moe/topk.py": ("TopKOutputFormat",),
+    "srt/layers/moe/topk.py": (
+        "TopKOutputFormat",
+        "BYPASSED",
+        "STANDARD",
+        "PACKED",
+        "output_format",
+        "topk_config",
+        "num_expert_group",
+        "correction_bias",
+    ),
 }
 
 logger = logging.getLogger(__name__)
 
+
+@dataclasses.dataclass(frozen=True)
+class PreparedMoeLayer:
+    """Packed SM103 MoE metadata stored outside SGLang layer modules."""
+
+    fc2_records: torch.Tensor
+    w2_input_scale_quant: torch.Tensor
+    inter: int
+    swiglu_limit: float
+
+
 _RUNTIME: Optional[MegaMoeFlashRuntime] = None
 _LAYOUT_VERIFIED: set[int] = set()
+_PREPARED_EXPERTS: dict[int, PreparedMoeLayer] = {}
 
 
 def mega_nvfp4_moe_max_m() -> int:
     return MOE_FLASH_MAX_M
+
+
+def get_prepared_moe_layer(experts: object) -> Optional[PreparedMoeLayer]:
+    return _PREPARED_EXPERTS.get(id(experts))
+
+
+def register_prepared_moe_layer(experts: object, prepared: PreparedMoeLayer) -> None:
+    _PREPARED_EXPERTS[id(experts)] = prepared
+
+
+def clear_prepared_moe_layers() -> None:
+    _PREPARED_EXPERTS.clear()
 
 
 class MegaFp32DeferredFinalize(DeferredFinalize, frozen=True):
@@ -290,9 +324,14 @@ class MegaMoeFlashRuntime:
             quantize_hidden_states_fp4,
         )
 
+        prepared = get_prepared_moe_layer(layer)
+        if prepared is None:
+            raise RuntimeError(
+                "Nvfp4MoeSmallM_Flash layer is missing prepared SM103 metadata"
+            )
         m = int(hidden_states.shape[0])
-        inter = int(layer._mega_inter)
-        swiglu_limit = float(layer._mega_swiglu_limit)
+        inter = prepared.inter
+        swiglu_limit = prepared.swiglu_limit
         qa = _pick_q_acc(inter, m)
         cstr = cuda.CUstream(
             torch.cuda.current_stream(hidden_states.device).cuda_stream
@@ -343,9 +382,6 @@ class MegaMoeFlashRuntime:
                 id_ptr = Int64(self.ids_buf.data_ptr())
                 wt_ptr = Int64(self.wts_buf.data_ptr())
 
-        w2_in_q = getattr(
-            layer, "_mega_w2_input_scale_quant", layer.w2_input_scale_quant
-        )
         eng(
             Int64(layer.w13_weight.data.data_ptr()),
             Int64(x_fp4_u8.data_ptr()),
@@ -354,12 +390,12 @@ class MegaMoeFlashRuntime:
             wt_ptr,
             Int64(layer.g1_alphas.data.data_ptr()),
             Int64(layer.g2_alphas.data.data_ptr()),
-            Int64(w2_in_q.data_ptr()),
+            Int64(prepared.w2_input_scale_quant.data_ptr()),
             Float32(routed_scaling_factor),
             Int32(m),
             Int64(out_slice.data_ptr()),
             Int64(layer.w13_weight_scale.data.data_ptr()),
-            Int64(layer._mega_fc2_records.data_ptr()),
+            Int64(prepared.fc2_records.data_ptr()),
             Int32(self.nclusters),
             cstr,
         )
@@ -413,7 +449,7 @@ def prepare_nvfp4_moe_layer(layer, quant_method) -> bool:
     Raises ``ValueError`` / ``RuntimeError`` on contract or preparation failures
     instead of silently falling back.
     """
-    if getattr(layer, "_mega_fc2_records", None) is not None:
+    if get_prepared_moe_layer(layer) is not None:
         return True
     rc = getattr(layer, "moe_runner_config", None)
     if rc is None:
@@ -503,12 +539,18 @@ def prepare_nvfp4_moe_layer(layer, quant_method) -> bool:
 
     dev = layer.w2_weight.device
     _verify_trtllm_layout_once(dev, inter)
-    layer._mega_fc2_records = W.fc2_records(
+    fc2_records = W.fc2_records(
         layer.w2_weight.data, layer.w2_weight_scale.data, inter=inter
     )
-    layer._mega_w2_input_scale_quant = w2_in_q_vec
-    layer._mega_inter = inter
-    layer._mega_swiglu_limit = swiglu_limit
+    register_prepared_moe_layer(
+        layer,
+        PreparedMoeLayer(
+            fc2_records=fc2_records,
+            w2_input_scale_quant=w2_in_q_vec,
+            inter=inter,
+            swiglu_limit=swiglu_limit,
+        ),
+    )
 
     rt = get_mega_moe_flash_runtime(dev)
     if rt is None:
@@ -545,49 +587,85 @@ def get_routing_bias(moe_module) -> Optional[torch.Tensor]:
     return None
 
 
-def can_precheck_mega_nvfp4_moe(moe_module, hidden_states: torch.Tensor) -> bool:
-    """Fast pre-gate eligibility check (0 syncs, CUDA-graph safe)."""
+def _topk_output_format(moe_module):
+    topk = getattr(moe_module, "topk", None)
+    tc = getattr(topk, "topk_config", None) if topk is not None else None
+    return getattr(tc, "output_format", None)
+
+
+def _topk_num_expert_group(moe_module) -> Optional[int]:
+    topk = getattr(moe_module, "topk", None)
+    if topk is None:
+        return None
+    tc = getattr(topk, "topk_config", None)
+    n_grp = (
+        getattr(tc, "num_expert_group", None)
+        if tc is not None
+        else getattr(topk, "num_expert_group", None)
+    )
+    return int(n_grp) if n_grp is not None else None
+
+
+def moe_module_routing_handback_reason(
+    moe_module, *, force_bypass: bool = False
+) -> Optional[str]:
+    """Static routing checks that run before ``gate`` and ``topk`` (0 syncs)."""
+    from sglang.srt.layers.moe.topk import TopKOutputFormat
+
+    fmt = _topk_output_format(moe_module)
+    if fmt == TopKOutputFormat.PACKED:
+        return "topk_output_format=PACKED"
+    if fmt == TopKOutputFormat.BYPASSED or force_bypass:
+        if get_routing_bias(moe_module) is None:
+            return "missing_routing_bias"
+        n_grp = _topk_num_expert_group(moe_module)
+        if n_grp is not None and n_grp > 1:
+            return f"num_expert_group={n_grp}"
+    elif fmt is not None and fmt != TopKOutputFormat.STANDARD:
+        return f"unsupported_topk_format={fmt}"
+    return None
+
+
+def mega_nvfp4_moe_handback_reason(
+    moe_module,
+    hidden_states: torch.Tensor,
+    *,
+    force_bypass: bool = False,
+) -> Optional[str]:
+    """Pre-gate eligibility check returning a hand-back reason or ``None`` if eligible.
+
+    Every static and dynamic check runs before ``self.gate`` and ``self.topk`` so a
+    hand-back to SGLang never executes gate or topk twice.
+    """
     experts = getattr(moe_module, "experts", None)
-    if experts is None or getattr(experts, "_mega_fc2_records", None) is None:
-        return False
+    if experts is None or get_prepared_moe_layer(experts) is None:
+        return "layer_not_prepared"
     rt = get_mega_moe_flash_runtime()
     if rt is None:
-        return False
+        return "runtime_unavailable"
     m = int(hidden_states.shape[0])
     if m <= 0 or m > rt.max_m:
-        return False
-    if hidden_states.dtype != torch.bfloat16 or hidden_states.shape[-1] != HIDDEN:
-        return False
+        return f"m_out_of_range(m={m},max_m={rt.max_m})"
+    if hidden_states.dtype != torch.bfloat16:
+        return f"hidden_dtype={hidden_states.dtype}"
+    if hidden_states.shape[-1] != HIDDEN:
+        return f"hidden_dim={hidden_states.shape[-1]}"
     if getattr(moe_module, "num_fused_shared_experts", 0) != 0:
-        return False
+        return "fused_shared_experts"
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
     if is_batch_invariant_mode_enabled():
-        return False
-    return True
+        return "batch_invariant_mode"
+    return moe_module_routing_handback_reason(moe_module, force_bypass=force_bypass)
 
 
-def can_run_mega_nvfp4_moe(
-    moe_module, hidden_states: torch.Tensor, topk_output
+def can_precheck_mega_nvfp4_moe(
+    moe_module, hidden_states: torch.Tensor, *, force_bypass: bool = False
 ) -> bool:
-    """Fast eligibility check in DeepseekV2MoE forward (0 syncs, CUDA-graph safe)."""
-    if not can_precheck_mega_nvfp4_moe(moe_module, hidden_states):
-        return False
-    from sglang.srt.layers.moe.topk import TopKOutputFormat
-
-    if topk_output.format == TopKOutputFormat.BYPASSED:
-        if get_routing_bias(moe_module) is None:
-            return False
-        topk = getattr(moe_module, "topk", None)
-        tc = getattr(topk, "topk_config", None) if topk is not None else None
-        n_grp = (
-            getattr(tc, "num_expert_group", None)
-            if tc is not None
-            else getattr(topk, "num_expert_group", None)
+    """Fast pre-gate eligibility check (0 syncs, CUDA-graph safe)."""
+    return (
+        mega_nvfp4_moe_handback_reason(
+            moe_module, hidden_states, force_bypass=force_bypass
         )
-        if n_grp is not None and int(n_grp) > 1:
-            return False
-        return True
-    if topk_output.format == TopKOutputFormat.STANDARD:
-        return True
-    return False
+        is None
+    )

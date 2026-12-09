@@ -238,38 +238,13 @@ class KdaClusterVerifyRouter:
 
 
 def attach_to_glm5_next_layer(linear_attn_module) -> Optional[KdaClusterVerifyRouter]:
-    """Attach a KdaClusterVerifyRouter and verify o_norm metadata on a Glm5NextLinearAttention.
-
-    Safe to call right after model weight loading (does not mutate sglang/ source files):
-      1. Populates ``layer._k3_fused_decode_args`` (specifically index 5=onorm_weight fp32,
-         index 6=onorm_eps) for ALL local_num_heads in {8, 16, 32, 64} so even the C=1
-         fall-through to ``kda_decode_mtp`` runs with ``APPLY_ONORM=True``.
-      2. Builds and stashes ``linear_attn_module._kda_cluster_router`` on SM103.
-    """
+    """Build a KdaClusterVerifyRouter for a Glm5NextLinearAttention on SM103."""
     layer = linear_attn_module.attn
-    norm_w = linear_attn_module.o_norm.weight.data.float().contiguous()
-    norm_eps = float(linear_attn_module.o_norm.eps)
-
-    if getattr(layer, "_k3_fused_decode_args", None) is None:
-        seg = linear_attn_module.local_num_heads * linear_attn_module.head_dim
-        wt = layer.conv_weights.t()
-        conv_bias = (
-            layer.bias.float().contiguous()
-            if layer.bias is not None
-            else torch.zeros(3 * seg, dtype=torch.float32, device=wt.device)
-        )
-        layer._k3_fused_decode_args = (
-            wt[:, :seg].contiguous(),
-            wt[:, seg : 2 * seg].contiguous(),
-            wt[:, 2 * seg :].contiguous(),
-            conv_bias,
-            layer.A_log.detach().reshape(-1),
-            norm_w,
-            norm_eps,
-        )
-
     if not _is_sm103(layer.dt_bias.device):
         return None
+
+    norm_w = linear_attn_module.o_norm.weight.data.float().contiguous()
+    norm_eps = float(linear_attn_module.o_norm.eps)
 
     if hasattr(linear_attn_module, "fused_fg_b_proj"):
         f_b_w = linear_attn_module.fused_fg_b_proj.weight[0]
@@ -278,7 +253,7 @@ def attach_to_glm5_next_layer(linear_attn_module) -> Optional[KdaClusterVerifyRo
         f_b_w = linear_attn_module.f_b_proj.weight
         g_b_w = linear_attn_module.g_b_proj.weight
 
-    router = KdaClusterVerifyRouter(
+    return KdaClusterVerifyRouter(
         conv_weight=linear_attn_module.qkv_conv1d.weight,
         f_b_weight=f_b_w,
         g_b_weight=g_b_w,
@@ -289,6 +264,3 @@ def attach_to_glm5_next_layer(linear_attn_module) -> Optional[KdaClusterVerifyRo
         eps=norm_eps,
         conv_dim_first=False,
     )
-    linear_attn_module._kda_cluster_router = router
-    layer._kda_cluster_router = router
-    return router

@@ -26,6 +26,7 @@ glm5_next:
   gpus: 4
   tests:
     - test_glm5_next_server.py
+    - test_glm5_next_perf.py
 
 # The runner: four GB300 on one host, in SGLang's cu134 image: it carries the MSA
 # kernels SGLang's MiniMax-M3.1 support imports, at SGLang's pinned commit (no other

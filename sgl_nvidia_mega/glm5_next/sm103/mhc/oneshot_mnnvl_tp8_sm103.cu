@@ -184,7 +184,8 @@ void oneshot_tp8_ar_mhc_run(
     p.rank = st.rank;
     p.max_m = st.max_m;
     p.M = M;
-    p.deadline_ns = static_cast<unsigned long long>(deadline_ns > 0 ? deadline_ns : 10000000000ULL);
+    TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
+    p.deadline_ns = static_cast<unsigned long long>(deadline_ns);
     p.rms_eps = static_cast<float>(rms_eps);
     p.hc_eps = static_cast<float>(hc_eps);
     p.norm_eps = static_cast<float>(norm_eps);
@@ -275,7 +276,8 @@ void oneshot_tp8_deferred_moe_ar_mhc_run(
     p.rank = st.rank;
     p.max_m = st.max_m;
     p.M = M;
-    p.deadline_ns = static_cast<unsigned long long>(deadline_ns > 0 ? deadline_ns : 10000000000ULL);
+    TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
+    p.deadline_ns = static_cast<unsigned long long>(deadline_ns);
     p.rms_eps = static_cast<float>(rms_eps);
     p.hc_eps = static_cast<float>(hc_eps);
     p.norm_eps = static_cast<float>(norm_eps);
@@ -357,7 +359,8 @@ void oneshot_tp8_deferred_fp32_ar_mhc_run(
     p.rank = st.rank;
     p.max_m = st.max_m;
     p.M = M;
-    p.deadline_ns = static_cast<unsigned long long>(deadline_ns > 0 ? deadline_ns : 10000000000ULL);
+    TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
+    p.deadline_ns = static_cast<unsigned long long>(deadline_ns);
     p.rms_eps = static_cast<float>(rms_eps);
     p.hc_eps = static_cast<float>(hc_eps);
     p.norm_eps = static_cast<float>(norm_eps);
@@ -409,7 +412,8 @@ void oneshot_tp8_ar_rmsnorm_run(
     p.slot_stride_u4 = st.slot_stride_u4;
     p.rank = st.rank;
     p.max_m = st.max_m;
-    p.deadline_ns = static_cast<unsigned long long>(deadline_ns > 0 ? deadline_ns : 10000000000ULL);
+    TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
+    p.deadline_ns = static_cast<unsigned long long>(deadline_ns);
     p.norm_eps = static_cast<float>(norm_eps);
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();

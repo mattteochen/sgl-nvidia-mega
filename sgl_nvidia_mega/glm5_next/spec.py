@@ -6,36 +6,24 @@ Hard precision and numerical invariants enforced by this spec:
 - Exact ``swiglu_limit = 10.0`` clamping in FP32 registers (upper gate clamp, symmetric up clamp).
 - Pure FP8 KV cache (``fp8_e4m3``) and FP32 KDA recurrent state (``mamba_ssm_dtype="float32"``).
 - Pure-BF16 NextN draft weights, activations, and LM head (no draft quantization).
-- Lossless BF16 MoE combine (no FP8 MoE all-to-all combine).
 """
 
 from __future__ import annotations
 
 import importlib.util
 
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
+from sglang.kernels.plugin_kernels.nvidia.spec import (
+    Feature,
+    MegakernelSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+)
 
 from sgl_nvidia_mega.glm5_next import (
     ARCHITECTURE,
     HF_CONFIG,
     MODEL_TYPE,
-    env_bool,
-    ll,
 )
 from sgl_nvidia_mega.glm5_next.runtime import build as _runtime_build
 from sgl_nvidia_mega.glm5_next.runtime import (
@@ -47,10 +35,11 @@ from sgl_nvidia_mega.glm5_next.runtime import (
 from sgl_nvidia_mega.glm5_next.runtime import (
     slot_reasons,
 )
+from sgl_nvidia_mega.glm5_next.sm103 import gemm_plan as sm103_gemm_plan
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/nvidia/spec.py": (
         "Feature",
         "SPECULATIVE_DECODING",
         "MULTI_NODE_TP",
@@ -112,7 +101,7 @@ TOLERANCES = {
     "kda.verify.out_max_abs": 1e-2,
     "kda.verify.ssm_max_abs": 1e-4,
     "kda.verify.conv_max_abs": 0.0,
-    **ll.tolerances(),
+    **sm103_gemm_plan.TOLERANCES,
 }
 
 NUMERICS = Numerics(kind=NumericsKind.TOLERANCE, tolerances=TOLERANCES)
@@ -169,21 +158,19 @@ def toolchain_reasons() -> list[str]:
 
 
 def precision_policy_reasons() -> list[str]:
-    """Enforce pure-BF16 draft precision and lossless BF16 MoE combine."""
+    """Enforce pure-BF16 NextN draft precision."""
     from sglang.srt.environ import envs
 
     reasons: list[str] = []
-    for env_name in ("SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE", "SGLANG_GLM_NEXTN_MOE_PTPC"):
-        env_var = getattr(envs, env_name, None)
-        if env_var is not None and env_var.get():
-            reasons.append(
-                f"{env_name} must be 0: GLM-5.3-Flash NextN draft must preserve "
-                "pure-BF16 weights, activations, and LM head"
-            )
-    if env_bool("SGLANG_MB16_A2A_FP8_COMBINE"):
+    if envs.SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE.get():
         reasons.append(
-            "SGLANG_MB16_A2A_FP8_COMBINE must be 0: GLM-5.3-Flash requires lossless "
-            "BF16 MoE combine"
+            "SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE must be 0: GLM-5.3-Flash NextN draft "
+            "must preserve pure-BF16 weights, activations, and LM head"
+        )
+    if envs.SGLANG_GLM_NEXTN_MOE_PTPC.get():
+        reasons.append(
+            "SGLANG_GLM_NEXTN_MOE_PTPC must be 0: GLM-5.3-Flash NextN draft "
+            "must preserve pure-BF16 weights, activations, and LM head"
         )
     return reasons
 

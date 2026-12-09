@@ -9,14 +9,11 @@ import os
 from typing import Any, Callable, Optional
 
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import Step
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import Step
+from sglang.kernels.plugin_kernels.nvidia.spec import Step
 
 from sgl_nvidia_mega.glm5_next import SWIGLU_LIMIT
 from sgl_nvidia_mega.glm5_next.runtime import hooks
+from sgl_nvidia_mega.glm5_next.sm103 import gemm_plan as sm103_gemm_plan
 from sgl_nvidia_mega.glm5_next.sm103.kda.kda_cluster_integration import (
     attach_to_glm5_next_layer,
 )
@@ -31,7 +28,7 @@ from sgl_nvidia_mega.glm5_next.sm103.moe.mega_moe_flash_runtime import (
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": ("Step",),
+    "kernels/plugin_kernels/nvidia/spec.py": ("BuildContext", "deadline_s", "Step"),
 }
 
 logger = logging.getLogger(__name__)
@@ -67,6 +64,19 @@ def slot_reasons() -> list[str]:
 
 def eager_steps_allowed() -> bool:
     return any(os.environ.get(k, "") not in ("", "0") for k in EAGER_TEST_SWITCHES)
+
+
+def select_gemm_plan(
+    device_capability: Optional[tuple[int, int]] = None,
+) -> Optional[Any]:
+    """Select the architecture-specific BF16 GEMM plan for ``device_capability``."""
+    if device_capability is None:
+        if not torch.cuda.is_available():
+            return None
+        device_capability = torch.cuda.get_device_capability()
+    if device_capability == (10, 3):
+        return sm103_gemm_plan
+    return None
 
 
 def model_disable_reasons(model: Any) -> list[str]:
@@ -161,7 +171,9 @@ def _is_rank0() -> bool:
     return True
 
 
-def _prepare_target_model(model: Any, slots: frozenset[str]) -> dict[str, int]:
+def _prepare_target_model(
+    model: Any, slots: frozenset[str], *, deadline_s: float
+) -> dict[str, int]:
     """Prepare every active target slot on ``model`` and install its live hooks."""
     inner = getattr(model, "model", model)
     layers = getattr(inner, "layers", None)
@@ -179,14 +191,14 @@ def _prepare_target_model(model: Any, slots: frozenset[str]) -> dict[str, int]:
             if experts is None:
                 continue
             prepare_nvfp4_moe_layer(experts, getattr(experts, "quant_method", None))
-            mlp._glm5_next_moe_flash = True
+            hooks.register_moe_flash_module(mlp)
             moe_count += 1
         if moe_count > 0:
             prepared["moe_flash"] = moe_count
             live_slots.add("moe_flash")
 
     if "oneshot_ar_mhc" in slots:
-        rt = prepare_oneshot_ar_mhc_runtime()
+        rt = prepare_oneshot_ar_mhc_runtime(deadline_s=deadline_s)
         if rt is not None:
             mhc_count = 0
             for layer in layers:
@@ -195,8 +207,7 @@ def _prepare_target_model(model: Any, slots: frozenset[str]) -> dict[str, int]:
                 mhc_state = hooks.extract_mhc_state(layer)
                 if mhc_state is None:
                     continue
-                layer._glm5_next_mhc_state = mhc_state
-                layer._glm5_next_oneshot_mhc = True
+                hooks.register_mhc_layer(layer, mhc_state)
                 mhc_count += 1
             if mhc_count > 0:
                 prepared["oneshot_ar_mhc"] = mhc_count
@@ -210,14 +221,18 @@ def _prepare_target_model(model: Any, slots: frozenset[str]) -> dict[str, int]:
                 continue
             router = attach_to_glm5_next_layer(self_attn)
             if router is not None:
+                hooks.register_kda_router(self_attn, router)
                 kda_count += 1
         if kda_count > 0:
             prepared["kda_cluster"] = kda_count
             live_slots.add("kda_cluster")
 
     if "gemm_tgv" in slots:
-        prepared["gemm_tgv"] = 1
-        live_slots.add("gemm_tgv")
+        plan = select_gemm_plan()
+        if plan is not None:
+            hooks.set_gemm_plan(plan)
+            prepared["gemm_tgv"] = 1
+            live_slots.add("gemm_tgv")
 
     if live_slots:
         hooks.install_target_hooks(frozenset(live_slots))
@@ -240,5 +255,7 @@ def _prepare_target_model(model: Any, slots: frozenset[str]) -> dict[str, int]:
 def build(model: Any, ctx: Any) -> BuiltGlm5Next:
     """Prepare the GLM-5.3-Flash SM103 megakernel state and install live hooks."""
     slots = active_slots()
-    prepared = _prepare_target_model(model, slots) if slots else {}
+    prepared = (
+        _prepare_target_model(model, slots, deadline_s=ctx.deadline_s) if slots else {}
+    )
     return BuiltGlm5Next(slots=slots, prepared_layers=prepared)

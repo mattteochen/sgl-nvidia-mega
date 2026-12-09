@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""GLM-5.3-Flash (NVFP4) on GB300, TP4, MTP 4 steps / 5 draft tokens: the
-megakernel against SGLang's own path on the same GSM8K questions.
+"""GLM-5.3-Flash (NVFP4) on GB300, TP2/TP4/TP8, MTP 4 steps / 5 draft tokens: the
+megakernel against SGLang's own path on short prefills and GSM8K questions.
 
-``TestAccuracyAgainstBaseline`` launches the baseline (no
-``--enable-nvidia-megakernel``), scores it, stops it, then launches the candidate
-with the flag (and no extra model-specific environment variables) and scores it
-the same way: few-shot GSM8K (5 shots, all 1319 test questions, greedy, 512 new
-tokens), real speculative acceptance. Two client concurrencies: 3 requests (15
-verify rows) keep every step within both ``moe_flash`` (``M <= 16``) and
-``oneshot_ar_mhc`` (``M <= 32``); 8 requests (40 verify rows) move the batch
-across both boundaries and back. The candidate's log must show every target and
-draft slot activated and executed; the baseline's log must show no GLM-5.3-Flash
-megakernel lines.
+Each test class launches the baseline (no ``--enable-nvidia-megakernel``), scores it,
+stops it, then launches the candidate with the flag (and no extra model-specific
+environment variables) and scores it the same way:
+- Short-prefill parity (prompts <= 16 tokens, exercising ``moe_flash``,
+  ``oneshot_ar_mhc``, and ``gemm_tgv`` during prefill/extend).
+- Few-shot GSM8K (5 shots, all 1319 test questions, greedy, 512 new tokens), real
+  speculative acceptance, at two client concurrencies: 3 requests (15 verify rows,
+  within ``moe_flash`` M<=16 and ``oneshot_ar_mhc`` M<=32) and 8 requests (40 verify
+  rows, crossing both boundaries and back).
+
+The candidate's log must show every target and draft slot activated and executed; the
+baseline's log must show no GLM-5.3-Flash megakernel lines.
 """
 
 import concurrent.futures
@@ -25,13 +27,14 @@ import unittest
 from pathlib import Path
 
 import requests
+import torch
 from glm5_next_server import (
-    ARGS,
     BOUNDARY_REQUESTS,
     COVERED_REQUESTS,
     ENV,
     MODEL,
     URL,
+    args_for_tp,
 )
 from sglang.test.few_shot_gsm8k import (
     INVALID,
@@ -60,14 +63,31 @@ PARALLEL = (COVERED_REQUESTS, BOUNDARY_REQUESTS)
 ACCURACY_MARGIN = 0.015
 ACCEPT_RATIO = 0.9
 
+# Short prompts (<= 16 input tokens) so prefill itself enters moe_flash (M<=16),
+# oneshot_ar_mhc (M<=32), and gemm_tgv (M<=64).
+SHORT_PREFILL_PROMPTS = (
+    "2 + 2 =",
+    "Capital of France:",
+    "3 * 7 =",
+    "Spell cat:",
+)
+SHORT_PREFILL_MAX_NEW_TOKENS = 16
+
 TARGET_ACTIVE = re.compile(
     r"NVIDIA megakernel: GLM-5\.3-Flash target active: slots=\["
     r"'gemm_tgv', 'kda_cluster', 'moe_flash', 'oneshot_ar_mhc'\]"
 )
-DRAFT_ACTIVE = re.compile(
-    r"NVIDIA megakernel: GLM-5\.3-Flash draft active: "
-    r"eh_norm_sm103=on, row_parallel_eh_proj=on, draft_extend_row_select=on"
-)
+
+
+def _draft_active_pattern(tp_size: int) -> re.Pattern[str]:
+    row_parallel = "on" if tp_size in (2, 4) else "off"
+    return re.compile(
+        r"NVIDIA megakernel: GLM-5\.3-Flash draft active: "
+        rf"eh_norm_sm103=on, row_parallel_eh_proj={row_parallel}, "
+        r"draft_extend_row_select=on"
+    )
+
+
 SLOT_ENGAGED = {
     name: re.compile(rf"NVIDIA megakernel: GLM-5\.3-Flash slot engaged: {name}\b")
     for name in (
@@ -94,6 +114,26 @@ def _questions():
     labels = [get_answer_value(line["answer"]) for line in lines]
     assert INVALID not in labels
     return prompts, labels
+
+
+def _short_prefills(url: str) -> list[str]:
+    """Run short prompts (<= 16 input tokens) so prefill runs inside covered widths."""
+    outputs = []
+    for prompt in SHORT_PREFILL_PROMPTS:
+        r = requests.post(
+            url + "/generate",
+            json={
+                "text": prompt,
+                "sampling_params": {
+                    "temperature": 0,
+                    "max_new_tokens": SHORT_PREFILL_MAX_NEW_TOKENS,
+                },
+            },
+            timeout=600,
+        )
+        r.raise_for_status()
+        outputs.append(r.json()["text"])
+    return outputs
 
 
 def _gsm8k(url: str, parallel: int) -> dict:
@@ -182,19 +222,23 @@ def _refused_env():
     return [name for name in REFUSED_ENV if os.environ.get(name) is not None]
 
 
-@unittest.skipIf(URL, "launches the baseline and the candidate itself")
-class TestAccuracyAgainstBaseline(CustomTestCase):
-    """The baseline, then the candidate, on the same questions and settings."""
+class _BaseAccuracyAgainstBaseline(CustomTestCase):
+    """Shared baseline vs candidate accuracy harness parameterized by ``TP_SIZE``."""
+
+    TP_SIZE: int = 4
 
     @classmethod
     def setUpClass(cls):
+        if cls is _BaseAccuracyAgainstBaseline:
+            raise unittest.SkipTest("abstract base class")
         refused = _refused_env()
         if refused:
             raise RuntimeError(
                 f"unset {refused}: the comparison runs the shipped configuration with "
                 "real speculative acceptance"
             )
-        cls.results, cls.logs = {}, {}
+        cls.results, cls.short_prefills, cls.logs = {}, {}, {}
+        tp_args = args_for_tp(cls.TP_SIZE)
         for arm, flag in (("baseline", []), ("candidate", [FLAG_CLI])):
             files = tuple(
                 tempfile.NamedTemporaryFile("w+", suffix=s) for s in (".out", ".err")
@@ -203,11 +247,12 @@ class TestAccuracyAgainstBaseline(CustomTestCase):
                 MODEL,
                 DEFAULT_URL_FOR_TEST,
                 timeout=LAUNCH_TIMEOUT,
-                other_args=ARGS + flag,
+                other_args=tp_args + flag,
                 env={**os.environ, **ENV},
                 return_stdout_stderr=files,
             )
             try:
+                cls.short_prefills[arm] = _short_prefills(DEFAULT_URL_FOR_TEST)
                 cls.results[arm] = {
                     p: _gsm8k(DEFAULT_URL_FOR_TEST, p) for p in PARALLEL
                 }
@@ -222,12 +267,28 @@ class TestAccuracyAgainstBaseline(CustomTestCase):
     def test_candidate_engages_all_slots_and_baseline_does_not(self):
         cand, base = self.logs["candidate"], self.logs["baseline"]
         self.assertRegex(cand, TARGET_ACTIVE)
-        self.assertRegex(cand, DRAFT_ACTIVE)
+        self.assertRegex(cand, _draft_active_pattern(self.TP_SIZE))
         for name, pattern in SLOT_ENGAGED.items():
             self.assertRegex(
                 cand, pattern, f"candidate did not execute glm5_next slot {name!r}"
             )
         self.assertIsNone(ANY_MEGAKERNEL.search(base), "the baseline ran the plugin")
+
+    def test_short_prefill_parity(self):
+        base = self.short_prefills["baseline"]
+        cand = self.short_prefills["candidate"]
+        self.assertEqual(len(base), len(cand))
+        for prompt, b_out, c_out in zip(SHORT_PREFILL_PROMPTS, base, cand):
+            self.assertTrue(
+                c_out.strip(),
+                f"TP{self.TP_SIZE} short prefill {prompt!r} produced empty output",
+            )
+            self.assertEqual(
+                c_out,
+                b_out,
+                f"TP{self.TP_SIZE} short prefill {prompt!r} diverged: "
+                f"baseline={b_out!r} candidate={c_out!r}",
+            )
 
     def test_gsm8k_within_covered_widths(self):
         self._accuracy(COVERED_REQUESTS)
@@ -248,6 +309,31 @@ class TestAccuracyAgainstBaseline(CustomTestCase):
             self.results["baseline"][parallel], self.results["candidate"][parallel]
         )
         self.assertTrue(passed, line)
+
+
+@unittest.skipIf(URL, "launches the baseline and the candidate itself")
+class TestAccuracyAgainstBaseline(_BaseAccuracyAgainstBaseline):
+    """TP4 baseline vs candidate (inter=512, 16 KDA heads, row-parallel eh_proj)."""
+
+    TP_SIZE = 4
+
+
+@unittest.skipIf(URL, "launches the baseline and the candidate itself")
+class TestTp2AccuracyAgainstBaseline(_BaseAccuracyAgainstBaseline):
+    """TP2 baseline vs candidate on the 4-GPU runner (inter=1024, 32 KDA heads)."""
+
+    TP_SIZE = 2
+
+
+@unittest.skipIf(URL, "launches the baseline and the candidate itself")
+@unittest.skipIf(
+    not torch.cuda.is_available() or torch.cuda.device_count() < 8,
+    "TP8 requires 8 GPUs on the runner",
+)
+class TestTp8AccuracyAgainstBaseline(_BaseAccuracyAgainstBaseline):
+    """TP8 baseline vs candidate (MNNVL MCAST_1SHOT, inter=256, 8 KDA heads)."""
+
+    TP_SIZE = 8
 
 
 @unittest.skipUnless(URL, "scores a server that is already running")

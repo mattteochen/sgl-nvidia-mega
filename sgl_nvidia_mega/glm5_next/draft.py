@@ -15,25 +15,14 @@ import logging
 from typing import Any, Callable, Optional
 
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.nvidia.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import (
-        Feature,
-        MegakernelSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        Step,
-    )
+from sglang.kernels.plugin_kernels.nvidia.spec import (
+    Feature,
+    MegakernelSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+    Step,
+)
 
 from sgl_nvidia_mega.glm5_next import DRAFT_ARCHITECTURE, MODEL_TYPE
 from sgl_nvidia_mega.glm5_next import spec as target
@@ -45,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/nvidia/spec.py": (
         "Feature",
         "SPECULATIVE_DECODING",
         "MULTI_NODE_TP",
@@ -135,13 +124,16 @@ def _draft_quant_env_reasons() -> list[str]:
     from sglang.srt.environ import envs
 
     reasons: list[str] = []
-    for env_name in ("SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE", "SGLANG_GLM_NEXTN_MOE_PTPC"):
-        env_var = getattr(envs, env_name, None)
-        if env_var is not None and env_var.get():
-            reasons.append(
-                f"{env_name} must be 0: NextN draft requires pure-BF16 weights, "
-                "activations, and LM head"
-            )
+    if envs.SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE.get():
+        reasons.append(
+            "SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE must be 0: NextN draft requires "
+            "pure-BF16 weights, activations, and LM head"
+        )
+    if envs.SGLANG_GLM_NEXTN_MOE_PTPC.get():
+        reasons.append(
+            "SGLANG_GLM_NEXTN_MOE_PTPC must be 0: NextN draft requires "
+            "pure-BF16 weights, activations, and LM head"
+        )
     return reasons
 
 
@@ -230,7 +222,7 @@ def _build(model, hf_config, ctx) -> BuiltGlm5NextDraft:
             attn_boundary = getattr(decoder, "attn_boundary", None)
             row_select = attn_boundary is not None
             if row_select:
-                attn_boundary._glm5_next_draft_rowselect = True
+                hooks.register_draft_rowselect_boundary(attn_boundary)
             hooks.install_draft_hooks()
             if _is_rank0():
                 logger.info(

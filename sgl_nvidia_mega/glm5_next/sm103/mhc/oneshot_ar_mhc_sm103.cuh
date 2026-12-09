@@ -36,7 +36,7 @@ constexpr int kPartStride = 32;
 constexpr int kRowVecs = kHidden / 8;     // 512 uint4s per row
 constexpr uint32_t kSentU16 = 0x8000u;    // -0.0bf16 sentinel
 constexpr uint32_t kSentU32 = 0x80008000u;
-constexpr int kMaxSpin = 50000000;
+constexpr uint32_t kPollTimerStride = 16;
 
 // ============================================================================
 // PTX primitives
@@ -155,6 +155,26 @@ __device__ __forceinline__ void pdl_trigger() {
 #endif
 }
 
+__device__ __forceinline__ unsigned long long global_timer_ns() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)::"memory");
+    return t;
+}
+
+struct PollDeadline {
+    unsigned long long start = 0;
+    uint32_t iters = 0;
+    __device__ __forceinline__ bool expired(unsigned long long limit_ns) {
+        if ((++iters & (kPollTimerStride - 1)) != 0) return false;
+        const unsigned long long now = global_timer_ns();
+        if (start == 0) {
+            start = now;
+            return false;
+        }
+        return (now - start) > limit_ns;
+    }
+};
+
 // Rotating-sentinel P2P helpers (system scope)
 __device__ __forceinline__ uint32_t canon_bf16x2(uint32_t x) {
     uint32_t lo = x & 0x0000FFFFu;
@@ -181,14 +201,16 @@ __device__ __forceinline__ bool has_sentinel_u4(uint4 v) {
 __device__ __forceinline__ void st_sys_u4(uint4* addr, uint4 val) {
     asm volatile("st.relaxed.sys.global.v4.b32 [%4], {%0, %1, %2, %3};"
                  :
-                 : "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w), "l"(addr));
+                 : "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w), "l"(addr)
+                 : "memory");
 }
 
 __device__ __forceinline__ uint4 ld_sys_u4(const uint4* addr) {
     uint4 val;
     asm volatile("ld.relaxed.sys.global.v4.b32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
-                 : "l"(addr));
+                 : "l"(addr)
+                 : "memory");
     return val;
 }
 
@@ -324,6 +346,7 @@ struct OneshotArMhcParams {
     int64_t slot_stride_u4;
     int64_t lane_stride_u4;
     int M;
+    unsigned long long deadline_ns;
     float rms_eps;
     float hc_eps;
     float norm_eps;
@@ -521,14 +544,14 @@ __global__ __launch_bounds__(128) void oneshot_ar_mhc_kernel(
             acc_x[2 * i + 1] = f.y;
         }
 
-        // 3. Lock-free poll on my_buf[slot] (in arrival order for TP4)
+        // 3. Lock-free poll on my_buf[slot] (fail-stop on %globaltimer deadline)
         if constexpr (kWorldSize == 2) {
             const uint4* poll_ptr = p.my_buf + static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
             uint4 r0 = ld_sys_u4(poll_ptr);
-            int spin = 0;
-            while (has_sentinel_u4(r0) && spin < kMaxSpin) {
+            PollDeadline dl;
+            while (has_sentinel_u4(r0)) {
+                if (dl.expired(p.deadline_ns)) __trap();
                 r0 = ld_sys_u4(poll_ptr);
-                ++spin;
             }
             acc_u4_fp32(acc_x, r0);
         } else {
@@ -537,10 +560,10 @@ __global__ __launch_bounds__(128) void oneshot_ar_mhc_kernel(
             for (int lane_id = 0; lane_id < 3; ++lane_id) {
                 const uint4* poll_ptr = p.my_buf + recv_base + lane_id * p.lane_stride_u4;
                 uint4 rp = ld_sys_u4(poll_ptr);
-                int spin = 0;
-                while (has_sentinel_u4(rp) && spin < kMaxSpin) {
+                PollDeadline dl;
+                while (has_sentinel_u4(rp)) {
+                    if (dl.expired(p.deadline_ns)) __trap();
                     rp = ld_sys_u4(poll_ptr);
-                    ++spin;
                 }
                 acc_u4_fp32(acc_x, rp);
             }
@@ -795,6 +818,7 @@ struct ArRmsNormParams {
     uint32_t* row_steps;               // [MAX_M]
     int64_t slot_stride_u4;
     int64_t lane_stride_u4;
+    unsigned long long deadline_ns;
     float norm_eps;
 };
 
@@ -877,17 +901,25 @@ __global__ __launch_bounds__(256) void oneshot_ar_rmsnorm_kernel(
         a1[2 * i] = f1.x; a1[2 * i + 1] = f1.y;
     }
 
-    // 3. Poll peers and reduce
+    // 3. Poll peers and reduce (fail-stop on %globaltimer deadline)
     if constexpr (kWorldSize == 2) {
         const int64_t r_off = static_cast<int64_t>(slot) * p.slot_stride_u4;
-        uint4 p0 = ld_sys_u4(p.my_buf + r_off + v0);
-        int sp0 = 0;
-        while (has_sentinel_u4(p0) && sp0 < kMaxSpin) { p0 = ld_sys_u4(p.my_buf + r_off + v0); ++sp0; }
+        const uint4* ptr0 = p.my_buf + r_off + v0;
+        uint4 p0 = ld_sys_u4(ptr0);
+        PollDeadline dl0;
+        while (has_sentinel_u4(p0)) {
+            if (dl0.expired(p.deadline_ns)) __trap();
+            p0 = ld_sys_u4(ptr0);
+        }
         acc_u4_fp32(a0, p0);
 
-        uint4 p1 = ld_sys_u4(p.my_buf + r_off + v1);
-        int sp1 = 0;
-        while (has_sentinel_u4(p1) && sp1 < kMaxSpin) { p1 = ld_sys_u4(p.my_buf + r_off + v1); ++sp1; }
+        const uint4* ptr1 = p.my_buf + r_off + v1;
+        uint4 p1 = ld_sys_u4(ptr1);
+        PollDeadline dl1;
+        while (has_sentinel_u4(p1)) {
+            if (dl1.expired(p.deadline_ns)) __trap();
+            p1 = ld_sys_u4(ptr1);
+        }
         acc_u4_fp32(a1, p1);
     } else {
         const int64_t r_off = static_cast<int64_t>(slot) * p.slot_stride_u4;
@@ -895,14 +927,20 @@ __global__ __launch_bounds__(256) void oneshot_ar_rmsnorm_kernel(
         for (int l = 0; l < 3; ++l) {
             const uint4* ptr0 = p.my_buf + r_off + l * p.lane_stride_u4 + v0;
             uint4 p0 = ld_sys_u4(ptr0);
-            int sp0 = 0;
-            while (has_sentinel_u4(p0) && sp0 < kMaxSpin) { p0 = ld_sys_u4(ptr0); ++sp0; }
+            PollDeadline dl0;
+            while (has_sentinel_u4(p0)) {
+                if (dl0.expired(p.deadline_ns)) __trap();
+                p0 = ld_sys_u4(ptr0);
+            }
             acc_u4_fp32(a0, p0);
 
             const uint4* ptr1 = p.my_buf + r_off + l * p.lane_stride_u4 + v1;
             uint4 p1 = ld_sys_u4(ptr1);
-            int sp1 = 0;
-            while (has_sentinel_u4(p1) && sp1 < kMaxSpin) { p1 = ld_sys_u4(ptr1); ++sp1; }
+            PollDeadline dl1;
+            while (has_sentinel_u4(p1)) {
+                if (dl1.expired(p.deadline_ns)) __trap();
+                p1 = ld_sys_u4(ptr1);
+            }
             acc_u4_fp32(a1, p1);
         }
     }

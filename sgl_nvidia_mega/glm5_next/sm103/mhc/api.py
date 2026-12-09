@@ -13,17 +13,14 @@ fused with single-pass SM103 4-stream mHC boundary and:
 
 from __future__ import annotations
 
-import fcntl
 import logging
-import os
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
-from torch.utils.cpp_extension import load as _load_cpp_ext
 
-from sgl_nvidia_mega.common.jit import cache_dir
+from sgl_nvidia_mega.glm5_next.sm103 import load_sm103_cpp_extension
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
@@ -48,53 +45,24 @@ ONESHOT_AR_MHC_MAX_M = 32
 ONESHOT_AR_MHC_HIDDEN = 4096
 ONESHOT_AR_MHC_HC_MULT = 4
 ONESHOT_AR_MHC_POST_MULT = 2.0
-ONESHOT_AR_MHC_TP8_DEADLINE_NS = 10_000_000_000  # 10 s %globaltimer fail-stop
 
 
-def _resolve_arch() -> str:
-    if torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability()
-        return f"sm_{major}{minor}a" if major >= 9 else f"sm_{major}{minor}"
-    return "sm_103a"
+def _deadline_ns(deadline_s: float) -> int:
+    ns = int(round(float(deadline_s) * 1e9))
+    if ns <= 0:
+        raise ValueError(f"oneshot_ar_mhc requires deadline_s > 0, got {deadline_s!r}")
+    return ns
 
 
 def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None):
-    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            f"oneshot_ar_mhc: extension {name} must be loaded before CUDA-graph capture"
-        )
-    arch = arch_override or _resolve_arch()
-    compute = arch.replace("sm_", "compute_")
-
-    os.environ.setdefault("MAX_JOBS", "8")
-    os.environ.setdefault("CMAKE_BUILD_PARALLEL_LEVEL", "8")
-
-    base = os.environ.get("TORCH_EXTENSIONS_DIR") or str(cache_dir() / "ext_cache")
-    build_dir = str(Path(base) / f"{name}_{arch}")
-    Path(build_dir).mkdir(parents=True, exist_ok=True)
-
-    lock_path = Path(build_dir) / ".build.lock"
-    with open(lock_path, "w") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        try:
-            ext = _load_cpp_ext(
-                name=name,
-                sources=[str(_THIS_DIR / source_file)],
-                extra_include_paths=[str(_THIS_DIR)],
-                extra_cflags=["-O3", "-std=c++20"],
-                extra_cuda_cflags=[
-                    "-O3",
-                    "-std=c++20",
-                    f"-gencode=arch={compute},code={arch}",
-                    "--use_fast_math",
-                    "--diag-suppress=39,161,174,177,186,940",
-                ],
-                build_directory=build_dir,
-                verbose=False,
-            )
-        finally:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
-    return ext
+    return load_sm103_cpp_extension(
+        name=name,
+        build_subdir=name,
+        sources=[str(_THIS_DIR / source_file)],
+        extra_include_paths=[str(_THIS_DIR)],
+        extra_cuda_cflags=["--use_fast_math"],
+        arch_override=arch_override,
+    )
 
 
 def load_oneshot_ar_mhc_extension(arch_override: Optional[str] = None):
@@ -167,10 +135,17 @@ def _pick_splits_k_tp8(m: int) -> int:
 class OneshotArMhcRuntime:
     """Singleton per-rank ring and scratch buffers for fused 1-shot AR + mHC (TP2/TP4 IPC & TP8 MNNVL)."""
 
-    def __init__(self, tp_group, max_m: int = ONESHOT_AR_MHC_MAX_M) -> None:
+    def __init__(
+        self,
+        tp_group,
+        *,
+        deadline_s: float,
+        max_m: int = ONESHOT_AR_MHC_MAX_M,
+    ) -> None:
         self.tp_size = int(tp_group.world_size)
         self.tp_rank = int(tp_group.rank_in_group)
         self.max_m = int(max_m)
+        self.deadline_ns = _deadline_ns(deadline_s)
         self.ring_id = 0
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.use_pdl = True
@@ -247,18 +222,20 @@ class OneshotArMhcRuntime:
             if self.is_tp8:
                 mode_name = "MCAST_1SHOT" if self.tp8_mode == 0 else "UNICAST_1SHOT"
                 logger.info(
-                    "oneshot_ar_mhc TP8 MNNVL initialized (backend=%s, mode=%s, max_m=%d, pdl=%s)",
+                    "oneshot_ar_mhc TP8 MNNVL initialized (backend=%s, mode=%s, max_m=%d, pdl=%s, deadline_s=%.3f)",
                     self.tp8_backend,
                     mode_name,
                     self.max_m,
                     self.use_pdl,
+                    self.deadline_ns * 1e-9,
                 )
             else:
                 logger.info(
-                    "oneshot_ar_mhc IPC initialized (tp=%d, max_m=%d, pdl=%s)",
+                    "oneshot_ar_mhc IPC initialized (tp=%d, max_m=%d, pdl=%s, deadline_s=%.3f)",
                     self.tp_size,
                     self.max_m,
                     self.use_pdl,
+                    self.deadline_ns * 1e-9,
                 )
 
     def supports_m(self, m: int) -> bool:
@@ -338,7 +315,7 @@ class OneshotArMhcRuntime:
                 float(hc_post_mult),
                 _pick_splits_k_tp8(m),
                 self.use_pdl,
-                ONESHOT_AR_MHC_TP8_DEADLINE_NS,
+                self.deadline_ns,
             )
         else:
             self.ext.oneshot_ar_mhc_run(
@@ -364,6 +341,7 @@ class OneshotArMhcRuntime:
                 float(hc_post_mult),
                 0,
                 self.use_pdl,
+                self.deadline_ns,
             )
         return x_normed, residual_out, next_comb, next_post
 
@@ -425,7 +403,7 @@ class OneshotArMhcRuntime:
                 float(hc_post_mult),
                 _pick_splits_k_tp8(m),
                 self.use_pdl,
-                ONESHOT_AR_MHC_TP8_DEADLINE_NS,
+                self.deadline_ns,
             )
         else:
             self.ext.oneshot_deferred_moe_ar_mhc_run(
@@ -454,6 +432,7 @@ class OneshotArMhcRuntime:
                 float(hc_post_mult),
                 0,
                 self.use_pdl,
+                self.deadline_ns,
             )
         return x_normed, residual_out, next_comb, next_post
 
@@ -512,7 +491,7 @@ class OneshotArMhcRuntime:
                 float(hc_post_mult),
                 _pick_splits_k_tp8(m),
                 self.use_pdl,
-                ONESHOT_AR_MHC_TP8_DEADLINE_NS,
+                self.deadline_ns,
             )
         else:
             self.ext.oneshot_deferred_fp32_ar_mhc_run(
@@ -539,15 +518,20 @@ class OneshotArMhcRuntime:
                 float(hc_post_mult),
                 0,
                 self.use_pdl,
+                self.deadline_ns,
             )
         return x_normed, residual_out, next_comb, next_post
 
 
 def init_oneshot_ar_mhc_runtime(
-    tp_group, max_m: int = ONESHOT_AR_MHC_MAX_M
+    tp_group,
+    *,
+    deadline_s: float,
+    max_m: int = ONESHOT_AR_MHC_MAX_M,
 ) -> Optional[OneshotArMhcRuntime]:
     """Collectively initialize the singleton fused 1-shot AR + mHC runtime before CUDA-graph capture."""
     global _RUNTIME
+    _deadline_ns(deadline_s)
     if _RUNTIME is not None:
         return _RUNTIME
     if tp_group is None or int(tp_group.world_size) not in (2, 4, 8):
@@ -557,7 +541,9 @@ def init_oneshot_ar_mhc_runtime(
     major, _ = torch.cuda.get_device_capability()
     if major < 10:
         return None
-    _RUNTIME = OneshotArMhcRuntime(tp_group=tp_group, max_m=max_m)
+    _RUNTIME = OneshotArMhcRuntime(
+        tp_group=tp_group, deadline_s=deadline_s, max_m=max_m
+    )
     return _RUNTIME
 
 
@@ -565,9 +551,12 @@ def get_oneshot_ar_mhc_runtime() -> Optional[OneshotArMhcRuntime]:
     return _RUNTIME
 
 
-def prepare_oneshot_ar_mhc_runtime() -> Optional[OneshotArMhcRuntime]:
+def prepare_oneshot_ar_mhc_runtime(
+    *, deadline_s: float
+) -> Optional[OneshotArMhcRuntime]:
     """Initialize the fused 1-shot AR + mHC ring once on TP2/TP4/TP8 SM103 before CUDA-graph capture."""
     global _RUNTIME
+    _deadline_ns(deadline_s)
     if _RUNTIME is not None:
         return _RUNTIME
     if not torch.cuda.is_available():
@@ -587,5 +576,9 @@ def prepare_oneshot_ar_mhc_runtime() -> Optional[OneshotArMhcRuntime]:
         or parallel.attn_cp_size != 1
     ):
         return None
-    _RUNTIME = OneshotArMhcRuntime(parallel.tp_group, max_m=ONESHOT_AR_MHC_MAX_M)
+    _RUNTIME = OneshotArMhcRuntime(
+        parallel.tp_group,
+        deadline_s=deadline_s,
+        max_m=ONESHOT_AR_MHC_MAX_M,
+    )
     return _RUNTIME

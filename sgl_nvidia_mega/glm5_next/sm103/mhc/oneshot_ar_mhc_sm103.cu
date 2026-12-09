@@ -152,13 +152,15 @@ void oneshot_ar_mhc_run(
     double norm_eps,
     double hc_post_mult,
     int64_t splits_k_override,
-    bool use_pdl) {
+    bool use_pdl,
+    int64_t deadline_ns) {
     const int M = static_cast<int>(x_local.size(0));
     if (M == 0) return;
 
     const IpcRingState& st = g_rings[ring_id];
     TORCH_CHECK(st.world_size == 2 || st.world_size == 4, "ring not initialized");
     TORCH_CHECK(M <= st.max_m && M <= 32, "M exceeds max_m or 32");
+    TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
 
     const int splits_k = (splits_k_override > 0) ? static_cast<int>(splits_k_override) : pick_splits_k_oneshot(M);
 
@@ -185,6 +187,7 @@ void oneshot_ar_mhc_run(
     p.slot_stride_u4 = st.slot_stride_u4;
     p.lane_stride_u4 = st.lane_stride_u4;
     p.M = M;
+    p.deadline_ns = static_cast<unsigned long long>(deadline_ns);
     p.rms_eps = static_cast<float>(rms_eps);
     p.hc_eps = static_cast<float>(hc_eps);
     p.norm_eps = static_cast<float>(norm_eps);
@@ -220,13 +223,15 @@ void oneshot_deferred_moe_ar_mhc_run(
     double norm_eps,
     double hc_post_mult,
     int64_t splits_k_override,
-    bool use_pdl) {
+    bool use_pdl,
+    int64_t deadline_ns) {
     const int M = static_cast<int>(expert_weights.size(0));
     if (M == 0) return;
 
     const IpcRingState& st = g_rings[ring_id];
     TORCH_CHECK(st.world_size == 2 || st.world_size == 4, "ring not initialized");
     TORCH_CHECK(M <= st.max_m && M <= 32, "M exceeds max_m or 32");
+    TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
 
     const int top_k = static_cast<int>(expert_weights.size(1));
     const int splits_k = (splits_k_override > 0) ? static_cast<int>(splits_k_override) : pick_splits_k_oneshot(M);
@@ -266,6 +271,7 @@ void oneshot_deferred_moe_ar_mhc_run(
     p.slot_stride_u4 = st.slot_stride_u4;
     p.lane_stride_u4 = st.lane_stride_u4;
     p.M = M;
+    p.deadline_ns = static_cast<unsigned long long>(deadline_ns);
     p.rms_eps = static_cast<float>(rms_eps);
     p.hc_eps = static_cast<float>(hc_eps);
     p.norm_eps = static_cast<float>(norm_eps);
@@ -299,7 +305,8 @@ void oneshot_deferred_fp32_ar_mhc_run(
     double norm_eps,
     double hc_post_mult,
     int64_t splits_k_override,
-    bool use_pdl) {
+    bool use_pdl,
+    int64_t deadline_ns) {
     const int M = static_cast<int>(moe_fp32.size(0));
     if (M == 0) return;
 
@@ -307,6 +314,7 @@ void oneshot_deferred_fp32_ar_mhc_run(
     TORCH_CHECK(st.world_size == 2 || st.world_size == 4, "ring not initialized");
     TORCH_CHECK(M <= st.max_m && M <= 32, "M exceeds max_m or 32");
     TORCH_CHECK(moe_fp32.scalar_type() == torch::kFloat32, "moe_fp32 must be fp32");
+    TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
 
     const int splits_k = (splits_k_override > 0) ? static_cast<int>(splits_k_override) : pick_splits_k_oneshot(M);
 
@@ -337,6 +345,7 @@ void oneshot_deferred_fp32_ar_mhc_run(
     p.slot_stride_u4 = st.slot_stride_u4;
     p.lane_stride_u4 = st.lane_stride_u4;
     p.M = M;
+    p.deadline_ns = static_cast<unsigned long long>(deadline_ns);
     p.rms_eps = static_cast<float>(rms_eps);
     p.hc_eps = static_cast<float>(hc_eps);
     p.norm_eps = static_cast<float>(norm_eps);
@@ -356,13 +365,15 @@ void oneshot_ar_rmsnorm_run(
     const c10::optional<torch::Tensor>& residual_out,
     torch::Tensor& row_steps,
     double norm_eps,
-    bool use_pdl) {
+    bool use_pdl,
+    int64_t deadline_ns) {
     const int M = static_cast<int>(x_local.size(0));
     if (M == 0) return;
 
     const IpcRingState& st = g_rings[ring_id];
     TORCH_CHECK(st.world_size == 2 || st.world_size == 4, "ring not initialized");
     TORCH_CHECK(M <= st.max_m, "M exceeds max_m");
+    TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
 
     const bool has_res = residual_in.has_value();
     oneshot_ar_mhc::ArRmsNormParams p{};
@@ -378,6 +389,7 @@ void oneshot_ar_rmsnorm_run(
     p.row_steps = reinterpret_cast<uint32_t*>(row_steps.data_ptr<int32_t>());
     p.slot_stride_u4 = st.slot_stride_u4;
     p.lane_stride_u4 = st.lane_stride_u4;
+    p.deadline_ns = static_cast<unsigned long long>(deadline_ns);
     p.norm_eps = static_cast<float>(norm_eps);
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();

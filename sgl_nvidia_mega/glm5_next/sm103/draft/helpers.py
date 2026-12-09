@@ -5,12 +5,12 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
 
-from sgl_nvidia_mega.glm5_next.ll import gemm_plan
+from sgl_nvidia_mega.glm5_next.sm103 import gemm_plan as sm103_gemm_plan
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
@@ -20,8 +20,16 @@ SGLANG_READS = {
     ),
     "srt/layers/dp_attention.py": ("is_dp_attention_enabled",),
     "srt/layers/layer_boundary/__init__.py": ("get_attn_tp_context",),
-    "srt/model_executor/forward_batch_info.py": ("CaptureHiddenMode",),
-    "srt/runtime_context.py": ("get_forward", "get_parallel"),
+    "srt/model_executor/forward_batch_info.py": (
+        "CaptureHiddenMode",
+        "forward_mode",
+        "capture_hidden_mode",
+        "return_logprob",
+        "spec_info",
+        "extend_seq_lens",
+    ),
+    "srt/model_executor/forward_mode.py": ("is_draft_extend_v2",),
+    "srt/runtime_context.py": ("get_forward", "get_parallel", '"sp_active"'),
     "srt/distributed/communication_op.py": ("tensor_model_parallel_all_reduce",),
 }
 
@@ -31,14 +39,22 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # 1. Calibrated GB300 SM103 BF16 Dense & LM Head TGV Dispatch
 # ---------------------------------------------------------------------------
-def flash_tgv_decision(m: int, n: int, k: int) -> Optional[bool]:
+def flash_tgv_decision(
+    m: int, n: int, k: int, *, plan: Any = sm103_gemm_plan
+) -> Optional[bool]:
     """Return True/False if the GLM-5.3-Flash TGV plan overrides (m, n, k), else None."""
-    return gemm_plan.tgv_decision(m, n, k)
+    if plan is None:
+        return None
+    return plan.tgv_decision(m, n, k)
 
 
-def flash_tgv_tactic(m: int, n: int, k: int) -> Optional[int]:
+def flash_tgv_tactic(
+    m: int, n: int, k: int, *, plan: Any = sm103_gemm_plan
+) -> Optional[int]:
     """Return calibrated SM103 TGV tactic for (m, n, k), or None for default ladder."""
-    return gemm_plan.tgv_tactic(m, n, k)
+    if plan is None:
+        return None
+    return plan.tgv_tactic(m, n, k)
 
 
 def compute_lm_head_with_tgv(
@@ -47,10 +63,12 @@ def compute_lm_head_with_tgv(
     out: Optional[torch.Tensor],
     *,
     want_fp32: bool,
+    plan: Any = sm103_gemm_plan,
 ) -> Optional[torch.Tensor]:
     """SM103 TGV fast path for BF16 lm_head (``[M, 4096] x [N, 4096]``)."""
     if (
-        not hidden_states.is_cuda
+        plan is None
+        or not hidden_states.is_cuda
         or hidden_states.dtype != torch.bfloat16
         or weight.dtype != torch.bfloat16
         or hidden_states.dim() != 2
@@ -61,7 +79,7 @@ def compute_lm_head_with_tgv(
         return None
     m, k = int(hidden_states.shape[0]), int(hidden_states.shape[1])
     n = int(weight.shape[0])
-    if flash_tgv_decision(m, n, k) is not True:
+    if flash_tgv_decision(m, n, k, plan=plan) is not True:
         return None
     from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import cutedsl_bf16_gemm
 
@@ -91,14 +109,7 @@ def compute_lm_head_with_tgv(
 def compute_draft_extend_select_index(forward_batch) -> Optional[torch.Tensor]:
     """Return 1-D select_index [bs] for draft-extend forward modes, or None."""
     fm = getattr(forward_batch, "forward_mode", None)
-    if fm is None:
-        return None
-    _is_de = (
-        (hasattr(fm, "is_draft_extend") and fm.is_draft_extend())
-        or (hasattr(fm, "is_draft_extend_v2") and fm.is_draft_extend_v2())
-        or getattr(fm, "name", "") in ("DRAFT_EXTEND", "DRAFT_EXTEND_V2")
-    )
-    if not _is_de:
+    if fm is None or not fm.is_draft_extend_v2():
         return None
     from sglang.srt.layers.dp_attention import is_dp_attention_enabled
     from sglang.srt.layers.layer_boundary import get_attn_tp_context
@@ -169,7 +180,9 @@ class RowParallelEhProjModule(torch.nn.Module):
         return F.linear(x_shard, self.weight)
 
     def forward(self, eh_input: torch.Tensor) -> torch.Tensor:
-        from sglang.srt.distributed import tensor_model_parallel_all_reduce
+        from sglang.srt.distributed.communication_op import (
+            tensor_model_parallel_all_reduce,
+        )
 
         return tensor_model_parallel_all_reduce(self.forward_partial(eh_input))
 
