@@ -211,6 +211,8 @@ SGLANG_MIRRORS = {
     "srt/models/minimax_m3.py:MiniMaxM3MoE.forward": (
         "db9f516620b93c18",
         "34ac56b81a5b2309",
+        # sgl-project/sglang#55423 (MegaMoE branch only, which the spec excludes)
+        "b33b2e5601e97f2b",
     ),
     # sgl-project/sglang#51596 overlaps the routed input's quantize with the router
     "srt/models/minimax_m3.py:MiniMaxM3MoE.forward_normal": (

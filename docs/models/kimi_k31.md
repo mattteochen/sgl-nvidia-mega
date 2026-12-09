@@ -10,3 +10,9 @@ host bindings (sgl-project/sglang#48414); on an older SGLang its spec refuses ev
 configuration with that reason. It builds on its own
 copy of the Kimi K3 base (`kimi_k31/k3` and its kernels in `kimi_k31/sm103/k3`), so
 `sgl_nvidia_mega/kimi_k3` and the Kimi K3 path are unchanged.
+
+**Tests.** `test/e2e/test_kimi_k31_server.py` compares the megakernel with native SGLang at
+GB300 TP16 (four hosts of four GPUs): GSM8K-200 accuracy and acceptance length, and decode
+speed per user at 2K, 16K and 64K tokens of context, each with a verdict. The setup does
+not fit SGLang's GPU CI runner, so it is not in `test/e2e/ci_models.yaml`: launch each arm by
+hand with the arguments in `test/e2e/kimi_k31_server.py` and run the tests against it.

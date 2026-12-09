@@ -148,10 +148,15 @@ class KdaSplit:
         self.heads, self.gate_mode, self.has_bias = heads, gate_mode, has_bias
         early, lanes, self.occupancy, cluster, evict = (*schedule, 0, 0)[:5]
         self.early, self.staged = bool(early), early >= 2
-        # ReplaySSM reads the host's just-committed checkpoint/conv; do not move
-        # these reads ahead of the dependency wait without a restore boundary.
-        assert not replayssm or (tokens > 1 and not early and gate_mode != 2)
+        # ReplaySSM early: the pre-wait reads are the host's slot / scratch tables and the
+        # checkpoint / conv the eager commit wrote before the graph launch (a restore boundary), never
+        # same-step producer output; the KDA in-projection releases this kernel behind a fence
+        # (SplitKGemm late_release). Early needs the token-owned prologue (tokens == cluster).
+        assert not replayssm or (tokens > 1 and gate_mode != 2)
         self.gate_staged, self.tokens = early == 3, tokens
+        assert not (replayssm and early) or (
+            not self.staged and tokens == (cluster or (8 if batch == 1 else 4))
+        )
         assert gate_mode != 2 or not (early or cluster)
         assert tokens == 1 or not (self.staged or gate_mode == 2 or cluster == 16)
         # TP8 (12 heads) uses fast math; B1 releases dependents at entry.
@@ -253,7 +258,7 @@ class KdaSplit:
 
             if thread < 128:
                 if cutlass.const_expr(self.early):  # thread 0 arms; barrier 1 orders it
-                    self.setup(barrier, gate_barrier, partition, thread)
+                    self.setup(barrier, gate_barrier, partition, thread, qk_barrier)
                 # 64-bit page bases (slot x page stride passes Int32), 32-bit offsets.
                 page = lambda s: state[Int64(s), None, None, None]
                 state_page = page(slot)
@@ -483,7 +488,12 @@ class KdaSplit:
                         self.update(
                             history, dots, current, lanes, (start, stop), source
                         )
-                        if cutlass.const_expr(self.early and start == 0 and t == 0):
+                        # Early: the cluster barrier before the first DSMEM send (the token-owned
+                        # prologue already waited on it before its q / k multicast).
+                        first_send: cutlass.Constexpr = (
+                            start == 0 and t == 0 and not self.owned_tokens
+                        )
+                        if cutlass.const_expr(self.early and first_send):
                             cute.arch.cluster_wait()
                         for p in cutlass.range_constexpr(start, stop):
                             row = p * self.groups + group
@@ -636,6 +646,10 @@ class KdaSplit:
         fq = cute.math.rsqrt(qn + 1.0e-6, fastmath=True) * scale
         fk = cute.math.rsqrt(kn + 1.0e-6, fastmath=True)
         normalized = ((shared_q, q * fq), (shared_k, k * fk))
+        if cutlass.const_expr(
+            self.early
+        ):  # every peer armed its qk_barrier (setup) before the sends
+            cute.arch.cluster_wait()
         for rank in cutlass.range_constexpr(self.cluster):
             for target, value in normalized:
                 pointer = target.iterator + 128 * own + thread

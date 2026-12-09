@@ -50,7 +50,7 @@ from ...common.primitives import (
     warp_max_abs,
 )
 from ..experts import hidden_exponent
-from ..math import routed_situ as situ
+from ..math import routed_situ_runtime as situ
 
 
 @cute.jit

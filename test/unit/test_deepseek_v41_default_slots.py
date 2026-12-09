@@ -19,6 +19,9 @@ NUMERICS_DEFAULT_ON = {
     "wo_b_publish_split",
     "moe_balanced",
     "attn_core_lean",
+    "attn_core_lean_window_split",
+    "hop_final_collapse",
+    "hop_tp8_cluster",
 }
 
 
@@ -26,8 +29,8 @@ def test_the_default_on_slots_are_shipped_and_not_opt_in():
     on = set(runtime.DEFAULT_ON_SLOTS)
     assert on <= set(runtime.SHIPPED_SLOTS)
     assert not on & set(runtime.OPT_IN_SLOTS)
-    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 38
-    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 78
+    assert len(runtime.DEFAULT_ON_SLOTS) == len(on) == 44
+    assert len(runtime.SHIPPED_SLOTS) == len(set(runtime.SHIPPED_SLOTS)) == 84
     assert runtime.TP8_DEFAULT_SLOTS <= on
 
 
@@ -48,8 +51,11 @@ def test_the_numerics_changing_default_slots_are_labelled():
         "gemm2_pipe",
         "attn_indexer_logits_q6",
         "gemm2_reg_pool",
+        "hop_b_quad_trigger",
+        "gemm2_k128_3cta",
         "markov_shard_logits",
         "target_lm_head_xload",
+        "shared_down_ll",
     ):
         assert slot in on and slot not in runtime.NUMERICS_CHANGE_SLOTS
     assert runtime.NUMERICS_CHANGE_SLOTS <= set(
@@ -60,14 +66,11 @@ def test_the_numerics_changing_default_slots_are_labelled():
 @pytest.mark.parametrize(
     "slot",
     [
-        # not bitwise at attention TP8 + EP2, no resolved gain alone
-        "hop_final_collapse",
         # untuned tactics; measurement only
         "lm_head_pinned_tactic",
         "draft_lm_head_mxfp8",
         # no served gain shown
         "hop_b_cap16",
-        "hop_b_quad_trigger",
     ],
 )
 def test_the_remaining_slots_stay_opt_in(slot):
@@ -90,12 +93,23 @@ def test_a_default_slot_can_be_turned_off(monkeypatch, slot):
     needed_by = {
         "target_lm_head": {"target_lm_head_mxfp8", "target_lm_head_xload"},
         "target_lm_head_mxfp8": {"target_lm_head_xload"},
-        "swapab_h8": {"attn_core_lean"},
-        "wo_a_g1": {"attn_core_lean"},
+        "swapab_h8": {"attn_core_lean", "attn_core_lean_window_split"},
+        "wo_a_g1": {"attn_core_lean", "attn_core_lean_window_split"},
+        "attn_core_lean": {"attn_core_lean_window_split"},
     }
     rest = set(runtime.SHIPPED_SLOTS) - {slot} - needed_by.get(slot, set())
     monkeypatch.setattr(runtime, "SLOTS", frozenset(rest))
     assert runtime.slot_reasons() == []
+
+
+def test_window_split_requires_core_lean(monkeypatch):
+    monkeypatch.setattr(
+        runtime, "SLOTS", frozenset({"attn", "attn_core_lean_window_split"})
+    )
+    assert any(
+        "'attn_core_lean_window_split' needs slot 'attn_core_lean'" in r
+        for r in runtime.slot_reasons()
+    )
 
 
 @pytest.mark.parametrize(

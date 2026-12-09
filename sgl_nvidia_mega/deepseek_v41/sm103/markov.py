@@ -425,8 +425,12 @@ class ShardedMarkov:
             raise RuntimeError(
                 f"kernel set-up failed on a rank: {failure or 'another rank'}"
             )
-        self._peer_buffer, peer_pointers = self._allocate_peer_buffer(size)
-        self.peers = torch.tensor(peer_pointers, dtype=torch.int64, device=device)
+        self._peer_buffer, peer_pointers, self.multicast_ptr = (
+            self._allocate_peer_buffer(size)
+        )
+        self.peers = torch.tensor(
+            [*peer_pointers, self.multicast_ptr], dtype=torch.int64, device=device
+        )
         self._noise_stream = torch.cuda.Stream(device)
 
     def _layout_peer_buffer(self, *, keeps_logits: bool) -> int:
@@ -488,10 +492,10 @@ class ShardedMarkov:
                     )
                 self._kernels[base_dtype, name] = kernel
 
-    def _allocate_peer_buffer(self, size: int) -> tuple[torch.Tensor, list[int]]:
+    def _allocate_peer_buffer(self, size: int) -> tuple[torch.Tensor, list[int], int]:
         if self.group is None:
             buffer = torch.zeros(size, dtype=torch.uint8, device=self.device)
-            return buffer, [buffer.data_ptr()]
+            return buffer, [buffer.data_ptr()], 0
         import torch.distributed._symmetric_memory as symm_mem
 
         buffer = symm_mem.empty(size, dtype=torch.uint8, device=self.device)
@@ -500,11 +504,12 @@ class ShardedMarkov:
             handle.get_buffer(peer, (size,), torch.uint8, storage_offset=0).data_ptr()
             for peer in range(self.world)
         ]
+        multicast = int(getattr(handle, "multicast_ptr", 0) or 0)
         buffer.zero_()
         self._handle = handle
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
-        return buffer, pointers
+        return buffer, pointers, multicast
 
     def supports(self, base_logits: torch.Tensor) -> bool:
         """``[rows, num_steps, vocab or vocab // world]`` base logits the chain takes; depends

@@ -113,6 +113,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#47271: optional final-layer auxiliary capture;
         # _covered refuses capture_aux_hidden_states, so the tail is unchanged
         "a445cf01d19e5313",
+        # sgl-project/sglang#55873: _dsa_forward_uses_topk takes the batch; it gates
+        # only the PP handoff, which the spec refuses
+        "502dde53d5a5a530",
     ),
     "srt/models/deepseek_v2.py:DeepseekV2ForCausalLM.forward": "bbdd93599bb4ff3d",
 }

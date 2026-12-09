@@ -34,6 +34,7 @@ from ..common.primitives import (
     mx_rescale,
     pack_fp8,
     pack_pair,
+    prefetch_bulk,
     release_tmem,
     shared_address,
     smem_desc,
@@ -322,7 +323,7 @@ class ExpertsKernel(ExpertsGeometry):
     copy of this engine (nightly e4a5b55) does, to keep the PDL prologue overlap; a co-resident
     grid cannot deadlock on those waits.
     ``publish`` stages FC2 rows for ``finalize``: routing weights replace the output
-    arg, and (latent multicast, parity, rank) follow the SiTU scalars; ``"twoshot"``:
+    arg, and (latent multicast, parity, rank) follow the four SiTU scalars (beta, linear beta, their reciprocals); ``"twoshot"``:
     (receive slots [3 x TP, 64, 3584/TP], their owners' bases, parity x TP + rank) of
     ``common.twoshot`` instead. Capacity > 8 (grouped) takes the plan (``PLAN_BYTES``:
     MXFP8 x) in place of x. ``stream`` runs capacity <= 8 on the incremental producer
@@ -336,9 +337,14 @@ class ExpertsKernel(ExpertsGeometry):
     def __init__(
         self, tp, capacity, experts, grid, publish=False,
         stream=True, pregrouped=False, steal=False, activation_floor=None,
-        planned=False,
+        planned=False, ahead=False,
     ):  # fmt: skip
         super().__init__(tp, capacity)
+        # After its last weight load, each CTA's
+        # producer lane prefetches its share of the next layer's attention weights into L2 (a device table:
+        # [0] = rows, then (address, bytes) rows), so no side-stream CTA competes for the SMs the MoE
+        # tail takes when the experts exit.
+        self.ahead = ahead
         self.activation_floor = (
             tp == 8 if activation_floor is None else activation_floor
         )
@@ -398,9 +404,10 @@ class ExpertsKernel(ExpertsGeometry):
                     else:
                         lo = lo & Uint32(4294902015) | Uint32(tid % 16) << 8
             slot_words[2 * tid], slot_words[2 * tid + 1] = (lo, hi)
-        if cutlass.const_expr(not hoisted):
-            if tid == 160:
-                parity[0] = counters[cta]
+        # The call counter is read after the dependency wait (vLLM f4c96184's order); only the table clear is
+        # hoisted above it.
+        if tid == 160:
+            parity[0] = counters[cta]
         if cutlass.const_expr(self.capacity <= 2) and tid == 0:
             distinct[0] = pairs
         cute.arch.sync_threads()
@@ -1483,11 +1490,11 @@ class ExpertsKernel(ExpertsGeometry):
                     phase ^= 1
                 if kind == 0:
                     if self.partials(workspace, values, a, ranges, batch):
-                        self.store_hidden(sm, workspace, values, a, parity, scalars[:3])
+                        self.store_hidden(sm, workspace, values, a, parity, scalars[:4])
                 else:
                     self.fc2(sm, workspace, output, values, a, b, ranges)
         if cutlass.const_expr(self.publish):
-            self.finalize(workspace, output, batch, scalars[3:])
+            self.finalize(workspace, output, batch, scalars[4:])
 
     @cute.jit
     def __call__(self, *args):
@@ -1557,27 +1564,47 @@ class ExpertsKernel(ExpertsGeometry):
                 if cta < MAX_CTAS - self.grid:
                     counters[self.grid + cta] = Int32(-1)
 
+    @cute.jit
+    def prefetch_next(self, table, cta):
+        """This CTA's share of the next layer's ranges: 16 KiB chunks, chunk i of the concatenated rows to CTA
+        i % grid, as bulk L2 prefetches from the producer lane."""
+        worker, workers = Int64(cta), Int64(self.grid)
+        phase, row, rows = Int64(0), Int32(0), table[0].to(Int32)
+        while row < rows:
+            base, nbytes = table[1 + 2 * row], table[2 + 2 * row]
+            chunks = (nbytes + 16383) // 16384
+            index = worker - phase % workers
+            if index < 0:
+                index += workers
+            while index < chunks:
+                offset = index * 16384
+                size = nbytes - offset
+                if size > 16384:
+                    size = Int64(16384)
+                size = size & Int64(-16)
+                if size > 0:
+                    prefetch_bulk((base + offset) & Int64(-16), size.to(Int32))
+                index += workers
+            phase += chunks
+            row += 1
+
     @cute.kernel
     def kernel(self, args):
         x, ids, maps, w13_scales, w2_scales, workspace, output, batch, *scalars = args
+        ahead = None
+        if cutlass.const_expr(self.ahead):
+            ahead, scalars = scalars[-1], scalars[:-1]
         tid, warp, lane, cta = thread()
         sm = alloc(cutlass.utils.SmemAllocator(), Uint8, self.smem_bytes, 1024)
         tmem_base = self.initialize(sm, maps, batch)
-        # The routing preamble's input-independent half before griddepcontrol.wait: the per-CTA call
-        # counter (written at the end of the previous experts call, which every kernel in between has
-        # waited on; the route kernel just before never touches it) and the first-occurrence table fill
-        # (shared memory of weight stage 0, unused until the producer starts). Same bookkeeping, so
-        # bitwise (on VR200 each CTA loads its ids and finishes its consumer earlier).
+        # The routing preamble's input-independent half before griddepcontrol.wait: the first-occurrence
+        # table fill (shared memory of weight stage 0, unused until the producer starts); the per-CTA call
+        # counter is read after the wait, in ``route`` (vLLM f4c96184's order). Same bookkeeping, so bitwise.
         hoisted: cutlass.Constexpr = not self.grouped
         if cutlass.const_expr(hoisted):
             table = view(sm.iterator, 0, Int32, self.experts)
             for i in range(tid, self.experts, 384):
                 table[i] = Int32(2147483647)
-            if tid == 160:
-                parity = view(sm.iterator, self.off_misc + 864, Int32, 1)
-                parity[0] = view(workspace.iterator, self.ws_counter, Int32, MAX_CTAS)[
-                    cta
-                ]
         cute.arch.griddepcontrol_wait()
         counters = view(workspace.iterator, self.ws_counter, Int32, MAX_CTAS)
         if cutlass.const_expr(self.grouped):
@@ -1621,6 +1648,8 @@ class ExpertsKernel(ExpertsGeometry):
                     self.stream(*weights)
                 else:
                     self.produce(*weights)
+                if cutlass.const_expr(self.ahead):
+                    self.prefetch_next(ahead, cta)
         else:
             if cutlass.const_expr(not self.grouped):
                 ready = view(sm.iterator, self.off_misc + self.bar_xready, Uint64, 14)

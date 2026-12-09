@@ -3,7 +3,7 @@
 """Component ``draft_candidates`` (env ``MUSE_VR_DRAFT_CANDIDATES=1``, default off).
 
 The DFlash2 draft proposes its block through a candidate selector that needs, for every drafted position, the global
-top-k (k = 16) tokens of the target head. SGLang computes them in ``candidate_topk`` (``models/dflash.py``): each
+top-k (k = 16) tokens of the target head. SGLang computes them in ``candidate_topk`` (``speculative/dflash_candidate_topk.py``): each
 tensor-parallel rank projects onto its vocabulary shard and takes the shard's top-k, then two NCCL all-gathers
 collect every rank's values and global ids, ``torch.topk`` picks the global top-k from the gathered ``tp * k``
 entries and ``torch.gather`` maps them to ids; ``DFlash2DraftModel._transform_unary_logits`` then applies the output
@@ -46,7 +46,7 @@ from . import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/models/dflash.py": (
+    "srt/speculative/dflash_candidate_topk.py": (
         "get_parallel",
         "is_dense_head_weight",
         "should_apply_lm_head_quant_method",
@@ -294,7 +294,7 @@ def _preload(world: int, device) -> None:
 def _eligible(model, hidden: torch.Tensor):
     """(reason, context): reason is None when the fused path applies; context carries what it needs."""
     import sglang.kernels.ops.sampling.topk as sampling_topk
-    import sglang.srt.models.dflash as d
+    import sglang.srt.speculative.dflash_candidate_topk as d
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -364,7 +364,7 @@ def compute_candidates(original, model, hidden: torch.Tensor):
     if reason is not None:
         bed.count(NAME, "stock:" + reason)
         return original(model, hidden)
-    import sglang.srt.models.dflash as d
+    import sglang.srt.speculative.dflash_candidate_topk as d
 
     lm_head, comm, tp = ctx
     shard = lm_head.shard_indices

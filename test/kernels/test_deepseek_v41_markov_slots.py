@@ -46,6 +46,11 @@ SLOTS = {
         {"lowlat": True, "tail": True, "shard_logits": True},
         "shard",
     ),
+    "markov_multimem": (
+        {"lowlat": True, "tail": True, "extra_defines": ("-DMARKOV_MULTIMEM=0",)},
+        {"lowlat": True, "tail": True},
+        "all",
+    ),
 }
 
 needs_gpu = pytest.mark.skipif(
@@ -78,6 +83,21 @@ def _compare(device, group, rank, world, seed, slot) -> dict:
     w1 = (torch.randn(VOCAB, RANK, generator=g) * 0.05).to(device, torch.bfloat16)
     w2 = (torch.randn(VOCAB, RANK, generator=g) * 0.05).to(device, torch.bfloat16)
     chains = [_make(group, rank, world, w1, w2, kw) for kw in (ref_kw, slot_kw)]
+    if slot == "markov_multimem" and world > 1:
+        import torch.distributed as dist
+
+        has_mc = chains[1].multicast_ptr != 0
+        flags = [False] * world
+        dist.all_gather_object(flags, has_mc, group=group)
+        assert len(set(flags)) == 1, (
+            f"rank {rank}: inconsistent multicast_ptr across group: {flags}"
+        )
+        if not has_mc:
+            if os.environ.get("SGL_MEGA_REQUIRE_NVLS", "0") == "1":
+                raise AssertionError(
+                    f"rank {rank}: expected NVLS multicast_ptr != 0 for markov_multimem parity"
+                )
+            pytest.skip("symmetric memory did not supply an NVLS multicast mapping")
     vocab_local = VOCAB // world
     shard = slice(rank * vocab_local, (rank + 1) * vocab_local)
     foreign = torch.ones(VOCAB, dtype=torch.bool, device=device)

@@ -60,7 +60,9 @@ def tree_reduce(values, op):
 
 
 class OprojProducer:
-    def __init__(self, k, *, staged_blocks, rows=1, group_tiles=0, twoshot=False):
+    def __init__(
+        self, k, *, staged_blocks, rows=1, group_tiles=0, twoshot=False, x_shared=False
+    ):
         self.k, self.staged, self.rows = k, staged_blocks, rows
         self.twoshot = twoshot
         self.parts = 4 * rows
@@ -68,8 +70,12 @@ class OprojProducer:
         self.register_blocks = self.kblocks - self.staged
         self.group_tiles = group_tiles
         # Single pass: TP8 copies the batch to shared memory, TP16 loads registers.
-        self.shared_x = self.staged > 0 and not group_tiles
-        self.register_x = k == 768 and not group_tiles
+        # ``x_shared`` (the fused TP16 path; NVIDIA #192's X_SHARED): the CTA stages x in
+        # shared memory once, every load issued before the stores, instead of a register
+        # copy per warp: the same x words and MMAs, bitwise.
+        self.x_shared = x_shared and not group_tiles
+        self.shared_x = (self.staged > 0 or self.x_shared) and not group_tiles
+        self.register_x = k == 768 and not group_tiles and not self.x_shared
         self.x_stride = k // 8 + 4
         self.chains = max(1, 4 // (rows * max(1, group_tiles)))
 
@@ -255,10 +261,34 @@ class OprojProducer:
         cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(trigger_after_wait):
             cute.arch.griddepcontrol_launch_dependents()
-        xr = cute.make_rmem_tensor((NT, self.kblocks, 4), Uint32)
+        # x_shared: multiply reads x from shared memory, no register copy.
+        xr = (
+            None
+            if self.x_shared
+            else cute.make_rmem_tensor((NT, self.kblocks, 4), Uint32)
+        )
         if cutlass.const_expr(self.group_tiles):
             self.stage_x(x, xs, 0, 0)
-        if cutlass.const_expr(self.shared_x):
+        if cutlass.const_expr(self.x_shared):
+            chunks: Constexpr = M * (self.k // 8)
+            rounds: Constexpr = (chunks + 511) // 512
+            held = cute.make_rmem_tensor((rounds, 4), Uint32)
+            for i in cutlass.range_constexpr(rounds):
+                chunk = tid + i * 512
+                if chunk < chunks:
+                    token, col = chunk // (self.k // 8), chunk % (self.k // 8)
+                    words = load_vector(at(x, token, col * 8))
+                    for v in cutlass.range_constexpr(4):
+                        held[i, v] = words[v]
+            for i in cutlass.range_constexpr(rounds):
+                chunk = tid + i * 512
+                if chunk < chunks:
+                    token, col = chunk // (self.k // 8), chunk % (self.k // 8)
+                    words = tuple(held[i, v] for v in range(4))
+                    dst = xs.iterator + (token * self.x_stride + col) * 4
+                    store_shared_words(dst, words)
+            cute.arch.sync_threads()
+        elif cutlass.const_expr(self.shared_x):
             for chunk in range(tid, M * (self.k // 8), 512):
                 token, col = chunk // (self.k // 8), chunk % (self.k // 8)
                 words = load_vector(at(x, token, col * 8))

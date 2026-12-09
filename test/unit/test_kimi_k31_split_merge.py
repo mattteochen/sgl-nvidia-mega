@@ -187,12 +187,13 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             )
         except ImportError:
             self.skipTest("this SGLang has no DFlash runtime binding")
+        from sglang.srt.kernel_plugins.nvidia import kimi_k31_dflash_binding
         from sglang.srt.sampling.verify_accept import BlockAccept
 
         from sgl_nvidia_mega.kimi_k31.dflash import protocol
         from sgl_nvidia_mega.kimi_k31.dflash import runtime as rt
 
-        self.rt, self.calls = rt, []
+        self.rt, self.kb, self.calls = rt, kimi_k31_dflash_binding, []
         bound = rt.DFLASH_BINDINGS | (rt.DFLASH_STOCK_BINDINGS if self.STOCK else set())
         bindings = patch.object(rt.K31DFlashRuntime, "bindings", bound)
         bindings.start()
@@ -367,14 +368,20 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             "ForwardBatch": lambda **kw: log("forward_batch") or kw,
             "DFlashVerifyInput": lambda **kw: verify_input,
             "draft_tp_context": lambda layout: contextlib.nullcontext(),
-            "apply_dflash_simulated_acceptance": lambda **kw: (
-                log("simulate") or torch.tensor([11])
-            ),
-            "SIMULATE_ACC_LEN": 3.69,
             "enable_num_token_non_padded": lambda: False,
             "GenerationBatchResult": lambda **kw: kw,
         }.items():
             mocked = patch.object(rt, name, value)
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        # The binding's commit simulates the acceptance (SGLANG_SIMULATE_ACC_LEN).
+        for name, value in {
+            "apply_dflash_simulated_acceptance": lambda **kw: (
+                log("simulate") or torch.tensor([11])
+            ),
+            "SIMULATE_ACC_LEN": 3.69,
+        }.items():
+            mocked = patch.object(kimi_k31_dflash_binding, name, value)
             mocked.start()
             self.addCleanup(mocked.stop)
 
@@ -402,8 +409,23 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         )
 
     def _binding(self, bindings=None):
+        """The fakes by name, and SGLang's round methods over a worker holding the
+        fakes they read."""
         bindings = bindings or self.bindings
-        return types.SimpleNamespace(pull=lambda name: bindings[name])
+        self.binding_worker = types.SimpleNamespace(
+            target_worker=bindings["target_worker"],
+            _accept_block=lambda **kw: bindings["accept_block"](**kw),
+            _simulated_acc_len_rng=None,
+        )
+        real = self.kb.DFlashBinding(self.binding_worker, frozenset())
+        return types.SimpleNamespace(
+            pull=lambda name: bindings[name],
+            round_sampling=real.round_sampling,
+            sampling_params=real.sampling_params,
+            bind_verify=real.bind_verify,
+            greedy_accept=real.greedy_accept,
+            commit_block=real.commit_block,
+        )
 
     def _runtime(self):
         runtime = self.rt.K31DFlashRuntime(self._binding(), self.target)
@@ -438,6 +460,11 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             need_top_k=info["need_top_k_sampling"],
             need_top_p=info["need_top_p_sampling"],
             need_min_p=info["need_min_p_sampling"],
+            truncates=bool(
+                info["need_top_k_sampling"]
+                or info["need_top_p_sampling"]
+                or info["need_min_p_sampling"]
+            ),
             edits_logits=bool(
                 info["penalties"] is not None
                 or info["logit_bias"] is not None
@@ -731,6 +758,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         from sglang.srt.sampling.logit_bias import LogitBiasRows
         from sglang.srt.sampling.sampling_batch_info import SamplingFacts
         from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
+        from sglang.srt.sampling.verify_rows import VerifyRows
         from sglang.srt.speculative import dflash_worker_v2
 
         def watermark_copy(logits, **kwargs):
@@ -745,7 +773,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
             _use_triton_accept_bonus=False,
             _tp_sync=types.SimpleNamespace(sync=lambda *args: None),
         )
-        runtime._accept_block = types.MethodType(
+        self.binding_worker._accept_block = types.MethodType(
             dflash_worker_v2.DFlashWorkerV2._accept_block, worker
         )
         block = types.SimpleNamespace(
@@ -784,11 +812,11 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                         else None
                     ),
                 )
-                step = pipeline.bind_verify(
-                    batch,
-                    self.rt.VerifyRows.block(
-                        block.draft_tokens, positions=block.positions
-                    ),
+                step = self.kb.RoundVerify(
+                    pipeline.bind_verify(
+                        batch,
+                        VerifyRows.block(block.draft_tokens, positions=block.positions),
+                    )
                 )
                 logits = torch.zeros(self.BLOCK, 32)
                 logits[:, 5] = 1.0
@@ -801,6 +829,7 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                         None,
                         bs=1,
                         verify=step,
+                        truncates=False,
                     )
                 self.assertEqual(correct.tolist(), [2])
                 self.assertEqual(committed.tolist(), [3])
@@ -833,11 +862,11 @@ class K31DFlashRuntimeRound(unittest.TestCase):
         ):
             with (
                 self.subTest(simulate_len=simulate_len, mode=mode),
-                patch.object(self.rt, "SIMULATE_ACC_LEN", simulate_len),
-                patch.object(self.rt, "SIMULATE_ACC_METHOD", "match-expected"),
-                patch.object(self.rt, "SIMULATE_ACC_TOKEN_MODE", mode),
+                patch.object(self.kb, "SIMULATE_ACC_LEN", simulate_len),
+                patch.object(self.kb, "SIMULATE_ACC_METHOD", "match-expected"),
+                patch.object(self.kb, "SIMULATE_ACC_TOKEN_MODE", mode),
                 patch.object(
-                    self.rt,
+                    self.kb,
                     "apply_dflash_simulated_acceptance",
                     apply_dflash_simulated_acceptance,
                 ),
@@ -852,12 +881,14 @@ class K31DFlashRuntimeRound(unittest.TestCase):
                     (torch.zeros(1, 7, 16), torch.zeros(1, 7, 16)),
                     bs=1,
                     verify=None,
+                    truncates=False,
                 )
                 self.assertEqual(correct.tolist(), [expected[0]])
                 self.assertEqual(committed.tolist(), [expected[1]])
                 self.assertEqual(bonus.tolist(), [expected[2]])
                 self.assertEqual(tokens[:, : expected[1]].tolist(), [expected[3]])
-                self.assertIsNone(lengths)
+                # the committed lengths: the prefix and the committed tokens
+                self.assertEqual(lengths.tolist(), [5 + expected[1]])
 
     def test_no_recurrent_commit_and_a_domino_draft_follow_sglangs_round(self):
         if not self.STOCK:
@@ -1673,7 +1704,12 @@ class K31VerifyQ5(unittest.TestCase):
     def test_q5_breq3_runs_four_ctas_per_kda_head(self):
         scope = _load(
             "sm103/k3/kda/verify.py",
-            {"SM103_TP8_HEADS", "SM103_TP8_VERIFY", "verify_schedule"},
+            {
+                "SM103_TP8_HEADS",
+                "SM103_TP8_VERIFY",
+                "early_schedule",
+                "verify_schedule",
+            },
             torch=torch,
         )
         schedule = scope["verify_schedule"]

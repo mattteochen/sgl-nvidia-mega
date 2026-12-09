@@ -37,6 +37,9 @@ SPECS = (
         "sgl_nvidia_mega.minimax_m31.spec:SPEC",
     ),
     ("DSparkMiniMaxDraftModel", "sgl_nvidia_mega.minimax_m31.draft:SPEC"),
+    # Qwen3.8: the executor owns the target's and the MTP draft's forward.
+    ("Qwen4ExpForConditionalGeneration", "sgl_nvidia_mega.qwen3_8.spec:SPEC"),
+    ("Qwen4ExpForCausalLMMTP", "sgl_nvidia_mega.qwen3_8.spec:DRAFT_SPEC"),
     # Kimi K3.1: the DFlash target verify step and the sparse decode step
     ("KimiK31ForConditionalGeneration", "sgl_nvidia_mega.kimi_k31.spec:SPEC"),
     # the Kimi K3.1 DFlash drafts: their decoder layers on the megakernel chain. Both

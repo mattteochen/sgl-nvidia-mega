@@ -34,6 +34,11 @@ class HopA:
         """Slot wo_b_publish_split built: wo_b at 1-8 rows on muLLM's split-K kernel."""
         return self._runner.split is not None
 
+    @property
+    def tp8_cluster_tuned(self) -> bool:
+        """Slot hop_tp8_cluster built: TP8-tuned consumer clusters compiled on the mailbox."""
+        return bool(self._runner.hop is not None and self._runner.hop.tp8_cluster_tuned)
+
     def published(self, partial: torch.Tensor) -> bool:
         return self._runner.hop._published is partial
 
@@ -70,6 +75,7 @@ def build(
     hop_b_quad_trigger: bool = False,
     mbarrier_exchange: bool = False,
     final_collapse: bool = False,
+    tp8_cluster_tuning: bool = False,
     wo_b_split: bool = False,
 ) -> tuple[Optional[HopA], str]:
     """(the hop, "") or (None, why not). Collective over the TP group: a failure on
@@ -119,6 +125,7 @@ def build(
             ),
             mbarrier_exchange=mbarrier_exchange,
             final_collapse=hop_b and final_collapse,
+            tp8_cluster_tuning=tp8_cluster_tuning,
         )
         taken = tuple(runner.precompile_publish(wo_b, list(rows)))
         if wo_b_split and taken:

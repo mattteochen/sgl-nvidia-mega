@@ -134,6 +134,13 @@ class DraftDecode(DraftProposal):
                 deadline_s=deadline_s,
                 max_rows=DRAFT_MAX_ROWS,
                 final_collapse="draft_final_collapse" in slots,
+                early_trigger="early_trigger" in slots,
+                hop_b_start_trigger="hop_b_start_trigger" in slots,
+                publish_trigger_max_rows=(
+                    slot_plan.HOP_A_BATCH1_ROWS if "hop_b_quad_trigger" in slots else 0
+                ),
+                mbarrier_exchange="hop_mbar" in slots,
+                tp8_cluster_tuning="hop_tp8_cluster" in slots,
             )
         self._bound = {
             # slot draft_post: SGLang's fused all-reduce + mHC posts on the stages;

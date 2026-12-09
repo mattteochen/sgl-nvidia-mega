@@ -29,9 +29,8 @@ import logging
 import torch
 
 from sgl_nvidia_mega.minimax_m31 import PAGE, ROWS, weights
-from sgl_nvidia_mega.minimax_m31.sm103 import host
-from sgl_nvidia_mega.minimax_m31.sm103.attention import mega_attention
-from sgl_nvidia_mega.minimax_m31.sm103.moe import token_parallel as tp_moe
+from sgl_nvidia_mega.minimax_m31.kernels import host, mega_attention
+from sgl_nvidia_mega.minimax_m31.kernels import token_parallel as tp_moe
 from sgl_nvidia_mega.minimax_m31.spec import text_config
 
 logger = logging.getLogger(__name__)

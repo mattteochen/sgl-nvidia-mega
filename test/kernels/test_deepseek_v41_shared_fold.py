@@ -319,6 +319,48 @@ def test_down_proj_output_is_bitwise_on_the_folded_quant(inter, rows):
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
+@needs_gpu
+@pytest.mark.parametrize("rows", [1, 6, 8])
+@pytest.mark.parametrize("inter", [INTER, INTER_TP8])
+def test_shared_down_ll_matches_down_proj(inter, rows):
+    """Slot shared_down_ll: mxfp8_ll.linear on K-128-padded folded SwiGLU output vs
+    FlashInfer cute-dsl down_proj at TP4 (576->640) and TP8 (288->384) shard widths."""
+    from sglang.srt.layers.quantization.fp8_utils import (
+        flashinfer_mxfp8_blockscaled_linear,
+    )
+
+    from sgl_nvidia_mega.deepseek_v41.sm103.swiglu_ll import (
+        interleave_gate_up,
+        limit_bits,
+    )
+
+    limit = LIMITS[0]
+    w_q, w_sf = _weights(2 * inter, 11, edges=True)
+    wi_q, wi_sf = interleave_gate_up(w_q, w_sf)
+    g = torch.Generator(device="cuda").manual_seed(rows + inter)
+    d = torch.randn(K, inter, device="cuda", generator=g) / inter**0.5
+    d_q, d_sf = mxfp8_ll.quantize(d.bfloat16())
+    d_q, d_sf = d_q.contiguous(), d_sf.reshape(-1).contiguous()
+    d_q_pad, d_sf_pad = mxfp8_ll.pad_weight_k_128(d_q, d_sf)
+    q_stride = d_q_pad.shape[1]
+    buffers_ref = mxfp8_ll.swiglu_mxfp8_buffers(0, inter, 48)
+    buffers_ll = mxfp8_ll.swiglu_mxfp8_buffers(0, inter, 48, q_stride=q_stride)
+    x_q, x_s = _rows(rows, 400 + rows)
+    q_ref, s_ref = mxfp8_ll.linear_swiglu(
+        x_q, x_s, wi_q, wi_sf, limit_bits(limit), inter, buffers=buffers_ref
+    )
+    want = flashinfer_mxfp8_blockscaled_linear(
+        q_ref, d_q, d_sf, input_scale=s_ref, backend="cute-dsl"
+    )
+    q_ll, s_ll = mxfp8_ll.linear_swiglu(
+        x_q, x_s, wi_q, wi_sf, limit_bits(limit), inter, buffers=buffers_ll
+    )
+    out = torch.empty((rows, K), dtype=torch.bfloat16, device="cuda")
+    got = mxfp8_ll.linear(q_ll, s_ll, d_q_pad, d_sf_pad, out=out)
+    torch.cuda.synchronize()
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
 def test_early_release_is_refused_unless_down_proj_is_the_checked_gemm(monkeypatch):
     """Early release relies on down_proj's GEMM reading nothing before its grid wait:
     FlashInfer's cute-dsl MXFP8 GEMMs (persistent and split-K) at a checked release."""

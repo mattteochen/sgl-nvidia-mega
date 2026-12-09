@@ -18,8 +18,10 @@ from sglang.srt.model_executor.cuda_graph_config import default_cuda_graph_confi
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega.minimax_m31 import HF_CONFIG, SPARSE_CONFIG, draft, spec
-from sgl_nvidia_mega.minimax_m31.sm103 import nvcc
+from sgl_nvidia_mega.minimax_m31 import HF_CONFIG, SPARSE_CONFIG, draft, kernels, spec
+
+# the nvcc helper of the kernel directory this host runs (sm103/ on GB300 and on CPU)
+nvcc = kernels.module("nvcc")
 
 # the documented launch (README.md)
 DOCUMENTED = dict(
@@ -207,10 +209,10 @@ def test_each_slot_names_the_toolchain_it_misses(slots, missing, want):
 
 
 def test_only_slot_mega_asks_for_the_nvcc_floor():
-    """Slot markov builds with any nvcc; the QMUL4 floor is slot
-    mega's; the MoE slots build nothing."""
+    """Slot markov builds with any nvcc; the toolkit floor (QMUL4 on SM103, sm_107a
+    on SM107) is slot mega's; the MoE slots build nothing."""
     for slots, floor in (
-        ({"mega", "markov"}, nvcc.QMUL4_VERSION),
+        ({"mega", "markov"}, kernels.toolkit_floor()),
         ({"markov"}, None),
     ):
         _toolchain(slots)[1].assert_called_once_with(floor)

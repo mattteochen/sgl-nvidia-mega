@@ -95,6 +95,7 @@ def build(model, ctx, group) -> Boundaries:
             hop_b_quad_trigger="hop_b_quad_trigger" in runtime.SLOTS,
             mbarrier_exchange="hop_mbar" in runtime.SLOTS,
             final_collapse="hop_final_collapse" in runtime.SLOTS,
+            tp8_cluster_tuning="hop_tp8_cluster" in runtime.SLOTS,
             wo_b_split="wo_b_publish_split" in runtime.SLOTS
             and _wo_b_split_default_takes(m, runtime),
         )

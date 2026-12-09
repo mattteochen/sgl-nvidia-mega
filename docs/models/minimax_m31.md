@@ -3,14 +3,15 @@
 | GPU | Tensor parallel | Coverage |
 | --- | --- | --- |
 | GB300 (SM103) | 4 | DSpark target verify steps of 1 to 16 requests (8 to 128 rows, 8 a request) in one server: one request on the plugin's kernels, 2 to 16 on SGLang's step code with two bitwise MoE slots; one request's 7-row draft block; and the draft proposal's Markov chain at 1 to 16 requests |
+| Rubin (SM107) | 4 | The same steps and slots, on the kernels of `minimax_m31/sm107/` |
 
 Prefill, plain decode and verify steps of more than 16 requests run SGLang's standard path.
 
 ## Requirements
 
-- 4 x GB300 on one host
-- The MSA kernels SGLang's MiniMax-M3.1 support imports (SGLang's cu134 image carries them at SGLang's pinned commit) and Triton (slot `markov`'s noise kernel)
-- A CUDA toolkit (`nvcc`) >= 13.4 at `CUDA_HOME`, while slot `mega` or `markov` is requested
+- 4 x GB300 or 4 x Rubin on one host
+- The MSA kernels SGLang's MiniMax-M3.1 support imports (SGLang's cu134 image carries them at SGLang's pinned commit) and Triton (slot `markov`'s noise kernel); on Rubin, SGLang and MSA versions that run MiniMax-M3.1 on SM107
+- A CUDA toolkit (`nvcc`) at `CUDA_HOME`, while slot `mega` or `markov` is requested: >= 13.4 on GB300, >= 13.5 on Rubin (the first that targets sm_107a)
 
 The package's kernels build with `nvcc` (`minimax_m31/sm103/nvcc.py`), not with NVRTC as the other models' kernels do (`common/jit.py`), for two reasons:
 
@@ -18,6 +19,8 @@ The package's kernels build with `nvcc` (`minimax_m31/sm103/nvcc.py`), not with 
 - MegaAttention dequantizes NVFP4 with the QMUL4 instruction, which needs the CUDA 13.4 toolkit, the toolkit SGLang's own MiniMax-M3.1 path on Blackwell requires too.
 
 Each cubin is built once per node at load, cached on disk by the digest of its sources, options and compiler. Moving the launchers to NVRTC is left to a follow-up.
+
+The kernels live in one directory per GPU architecture: `minimax_m31/sm103/` for GB300 and `minimax_m31/sm107/` for Rubin, a copy of `sm103/` changed for Rubin. `minimax_m31/kernels.py` picks the directory once per process from the GPU's compute capability, and the model code imports kernel modules only through it. On Rubin, ptxas rejects QMUL4 for sm_107a, so `sm107/`'s MegaAttention computes the same four E4M3 bytes with one FP16 multiply and one rounding; its grids are GB300's.
 
 ## Launch
 

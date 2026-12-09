@@ -34,9 +34,8 @@ from sgl_nvidia_mega.minimax_m31 import (
     TP,
     weights,
 )
+from sgl_nvidia_mega.minimax_m31.kernels import backbone, host
 from sgl_nvidia_mega.minimax_m31.runtime import SLOTS, draft_slots
-from sgl_nvidia_mega.minimax_m31.sm103 import host
-from sgl_nvidia_mega.minimax_m31.sm103.draft import backbone
 from sgl_nvidia_mega.minimax_m31.spec import parity, scaled_rope, serves_this_step
 
 logger = logging.getLogger(__name__)

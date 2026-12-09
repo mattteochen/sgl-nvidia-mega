@@ -103,6 +103,11 @@ using i64 = long long;
 #ifndef MARKOV_SHARD_LOGITS
 #define MARKOV_SHARD_LOGITS 0
 #endif
+// 1: broadcast mailbox records and staged logits via NVLS hardware multicast
+// (multimem.st) using peers[world] when nonzero.
+#ifndef MARKOV_MULTIMEM
+#define MARKOV_MULTIMEM 1
+#endif
 
 namespace {
 
@@ -205,6 +210,18 @@ __device__ __forceinline__ u64 WarpMaxU64(u64 value) {
 __device__ __forceinline__ void StoreRecord(u64* address, u64 value) {
   asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(address), "l"(value) : "memory");
 }
+
+#if MARKOV_MULTIMEM
+__device__ __forceinline__ void FenceProxyAlias() {
+  asm volatile("fence.proxy.alias;" ::: "memory");
+}
+
+__device__ __forceinline__ void StoreVec16Multimem(void* address, uint4 v) {
+  asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1, %2, %3, %4};" ::"l"(address),
+               "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
+#endif
 
 __device__ __forceinline__ u64 LoadRecord(const u64* address) {
   u64 value;
@@ -582,6 +599,12 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
           const i64 element = vocab_offset + tile * 16 + vector * kVectorElements;
           *reinterpret_cast<uint4*>(logits_cache + req_state * cache_stride0 + step * cache_stride1 + element) = v;
           const i64 staged = staging_parity + static_cast<i64>(r * STEPS + step) * vocab + element;
+#if MARKOV_MULTIMEM && !MARKOV_SHARD_LOGITS
+          const i64 mc_base = peers[world];
+          if (mc_base != 0) {
+            StoreVec16Multimem(reinterpret_cast<CACHE_T*>(mc_base) + staged, v);
+          } else
+#endif
           for (int peer = 0; peer < (MARKOV_SHARD_LOGITS ? 0 : world); ++peer) {
             if (peer == rank) continue;
             *reinterpret_cast<uint4*>(reinterpret_cast<CACHE_T*>(PeerBase(peers, peer)) + staged) = v;
@@ -590,6 +613,9 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
         __syncwarp();
       }
     }
+#if MARKOV_MULTIMEM && !MARKOV_SHARD_LOGITS
+    if (keep_rows != 0u && peers[world] != 0) FenceProxyAlias();
+#endif
     STAMP(8 + 8 * step + 1);
     if (step + 1 < STEPS) load_inputs(step + 1);
 
@@ -621,6 +647,8 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
       }
       // Lane L posts row L % max_rows to rank L / max_rows. Rows past `rows` carry the
       // zero key so that every slot is rewritten on every launch of its parity.
+      // Polled mailbox records stay on the unicast mapping so readers polling via
+      // LoadRecord observe single-copy atomic updates in the same proxy.
 #if MARKOV_LOWLAT
       // (world * max_rows may exceed a warp: 8 ranks x 8 rows)
       for (int pair = lane; pair < world * max_rows; pair += 32) {
@@ -737,6 +765,8 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
         if (lane == 0) atomicExch(arrivals + step, 0u);
         // Only the last step's record must publish (system scope) the pushed logits.
         if (publish) __threadfence_system();
+        // Polled mailbox records stay on the unicast mapping so AwaitRecord observes
+        // single-copy atomic updates in the same proxy.
         for (int pass = 0; pass * 32 < max_rows * world; ++pass) {
           const int pair = pass * 32 + lane;
           const int r = pair / world;
@@ -845,6 +875,9 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) dsv41_markov_narrow(
 
   // The peers' shards are in this rank's staging buffer: copy them into the cache.
   if (launch_keeps && !MARKOV_SHARD_LOGITS) {
+#if MARKOV_MULTIMEM
+    if (peers[world] != 0) FenceProxyAlias();
+#endif
     const int vectors = vocab_local * static_cast<int>(sizeof(CACHE_T)) / 16;
     const int per_row_step = (world - 1) * vectors;
     const int total = rows * STEPS * per_row_step;

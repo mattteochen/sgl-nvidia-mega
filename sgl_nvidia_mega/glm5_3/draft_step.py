@@ -192,6 +192,8 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#53969 and #53970: a logit scale of 1.0 skips its multiply
         # (bitwise the same) and a megakernel verify lm_head (a target verify only)
         "4eaae8f154f3849c",
+        # sgl-project/sglang#54346: logits kept in the LM head dtype (beam search only)
+        "0c5265fb971185ee",
     ),
 }
 

@@ -173,9 +173,13 @@ static_assert(kHeads % kLocalHeads == 0, "the local heads tile the 16 MMA rows")
 constexpr int kDim = d41attn::kHeadDim;
 constexpr int kFeaturesPerWarp = kDim / kWarps;
 constexpr int kOutputTiles = kFeaturesPerWarp / 8;
-constexpr int kKeys = 64;
+#ifndef CORE_KEYS
+#define CORE_KEYS 64
+#endif
+constexpr int kKeys = CORE_KEYS;
 constexpr int kCompressedSplits = 10;
-constexpr int kWindowSplits = 2;
+constexpr int kWindowSplits = d41attn::kWindow / kKeys;
+constexpr int kDraftWindowSplits = 192 / kKeys;
 constexpr int kStride = kDim + 8;
 constexpr int kScoreStride = kKeys + 4;
 constexpr int kProbStride = kKeys + 8;
@@ -191,7 +195,13 @@ constexpr int kLeanGather = 256;
 // The lean gathered sparse entry's levers (kLean4 | kLeanGather) and the lean window
 // entry's (kLeanWindow), less the ones named above as gone.
 constexpr int kLean4Gather = kLeanMerge | kLeanKeys | kLeanSwap | kLeanMergeStage | kLeanGather;
-constexpr int kLeanWindow = kLeanKeys | kLeanSwap | kLeanGather;
+#ifndef CORE_WINDOW_MERGE_STAGE
+#define CORE_WINDOW_MERGE_STAGE 0
+#endif
+constexpr int kLeanWindow =
+    CORE_WINDOW_MERGE_STAGE
+        ? (kLeanMerge | kLeanKeys | kLeanSwap | kLeanMergeStage | kLeanGather)
+        : (kLeanKeys | kLeanSwap | kLeanGather);
 
 template <int kOStride>
 struct SharedStorageOf {
@@ -207,8 +217,11 @@ struct SharedStorageOf {
   float rotation[2 * d41attn::kRopePairs];
 };
 using SharedStorage = SharedStorageOf<kDim>;
-static_assert(sizeof(SharedStorage) == 90304, "core_lean.py restates the shared-memory size");
-static_assert(sizeof(SharedStorageOf<kDim + 8>) == sizeof(SharedStorage), "padded O tile");
+static_assert(CORE_KEYS != 64 || sizeof(SharedStorage) == 90304,
+              "core_lean.py restates the shared-memory size");
+static_assert(CORE_KEYS != 16 || sizeof(SharedStorageOf<kDim + 8>) == 52416,
+              "core_lean.py restates the 16-key window-split shared-memory size");
+static_assert(sizeof(SharedStorageOf<kDim + 8>) <= 90304, "padded O tile");
 
 __device__ __forceinline__ uint32_t SharedAddress(const void* pointer) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(pointer));
@@ -654,16 +667,19 @@ __device__ __forceinline__ void BatchedAttention(
     __syncthreads();
     if (!kSwap || warp < 8) {
       const int head = warp;
-      float scores[kKeys / 32];
+      constexpr int kScoreIters = kKeys >= 32 ? (kKeys / 32) : 1;
+      float scores[kScoreIters];
       float top = -INFINITY;
 #pragma unroll
-      for (int i = 0; i < kKeys / 32; ++i) {
+      for (int i = 0; i < kScoreIters; ++i) {
+        const int key = lane + 32 * i;
         if constexpr (kSwap) {
-          const int key = lane + 32 * i;
-          const float sum = smem.s[head][key] + smem.s[head + 8][key];
-          scores[i] = key < count && key_valid[key] ? __fmul_rn(sum, softmax_scale) : -INFINITY;
+          const float sum = key < kKeys ? (smem.s[head][key] + smem.s[head + 8][key]) : 0.0F;
+          scores[i] = key < kKeys && key < count && key_valid[key]
+                          ? __fmul_rn(sum, softmax_scale)
+                          : -INFINITY;
         } else {
-          scores[i] = smem.s[head][lane + 32 * i];
+          scores[i] = key < kKeys ? smem.s[head][key] : -INFINITY;
         }
         top = fmaxf(top, scores[i]);
       }
@@ -672,10 +688,13 @@ __device__ __forceinline__ void BatchedAttention(
       const float shift = top == -INFINITY ? 0.0F : top;
       float sum = 0.0F;
 #pragma unroll
-      for (int i = 0; i < kKeys / 32; ++i) {
-        const float probability = expf(scores[i] - shift);
+      for (int i = 0; i < kScoreIters; ++i) {
+        const int key = lane + 32 * i;
+        const float probability = key < kKeys ? expf(scores[i] - shift) : 0.0F;
         sum += probability;
-        smem.p[head][lane + 32 * i] = __float2bfloat16_rn(probability);
+        if (key < kKeys) {
+          smem.p[head][key] = __float2bfloat16_rn(probability);
+        }
       }
       sum = d41attn::WarpSum(sum);
       if (lane == 0) {
@@ -889,7 +908,8 @@ __device__ __forceinline__ void BatchedAttention(
         parts[rank][0] = pair.x;
         parts[rank][1] = pair.y;
       }
-      const float top = d41attn::WarpMax(peer_max);
+      const float top =
+          !kExtra ? fmaxf(d41attn::WarpMax(peer_max), smem.sink[head]) : d41attn::WarpMax(peer_max);
       const float lane_weight = expf((lane < kSplits ? peer_max : smem.sink[head]) - top);
       float denominator = 0.0F;
       float sum[kPer];
@@ -964,13 +984,15 @@ extern "C" __global__ __launch_bounds__(kThreads) void dsv41_core_lean_window_ea
   BatchedAttention<kWindowSplits, false, true, kLeanWindow>(CORE_ARGUMENTS);
 }
 
-// The DSpark draft's window-only attention (adapted): the window entry over three splits,
-// up to 192 window keys.
+// The DSpark draft's window-only attention (adapted): the window entry over up to 192
+// window keys (3 splits at kKeys=64, 12 splits at kKeys=16).
 extern "C" __global__ __launch_bounds__(kThreads) void dsv41_core_lean_window3(CORE_PARAMETERS) {
-  BatchedAttention<3, false, false, kLeanWindow, 3 * kKeys>(CORE_ARGUMENTS);
+  BatchedAttention<kDraftWindowSplits, false, false, kLeanWindow, kDraftWindowSplits * kKeys>(
+      CORE_ARGUMENTS);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) void dsv41_core_lean_window3_early(
     CORE_PARAMETERS) {
-  BatchedAttention<3, false, true, kLeanWindow, 3 * kKeys>(CORE_ARGUMENTS);
+  BatchedAttention<kDraftWindowSplits, false, true, kLeanWindow, kDraftWindowSplits * kKeys>(
+      CORE_ARGUMENTS);
 }

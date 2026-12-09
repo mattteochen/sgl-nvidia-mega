@@ -16,7 +16,7 @@ from functools import cache
 
 import torch
 
-from sgl_nvidia_mega.minimax_m31.sm103.moe import token_parallel as tp_moe
+from sgl_nvidia_mega.minimax_m31.kernels import token_parallel as tp_moe
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {

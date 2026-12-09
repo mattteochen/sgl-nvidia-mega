@@ -44,9 +44,12 @@ for itself what it serves:
 
 - **The binding** is the whole interface between the two. SGLang defines the
   entry points it calls, each covering a whole phase (build, a step, a round),
-  and the names of its state the package may read. The package declares which
-  names it uses, and the contract tests check both sides (see
-  [The SGLang contract](#the-sglang-contract)).
+  and the names of its state the package may read. State the package reads every
+  step or round (sampling, verify logits, the accept) comes through the binding
+  too, not from SGLang's internal modules: an SGLang PR that renames something
+  then updates the binding and its tests, and this package needs no change. The
+  package declares which names it uses, and the contract tests check both sides
+  (see [The SGLang contract](#the-sglang-contract)).
 - **The guard** is code in this package that decides whether it serves a
   setup or a step: the spec's refusal reasons, and checks such as the K3.1 DFlash
   runtime's `_unserved`. A setup it cannot serve at all is refused at startup. A
@@ -115,6 +118,13 @@ both together.
 
 ### The SGLang contract
 
+The package follows SGLang `main` only. Each spec declares the one megakernel API
+version it serves, as a constant; SGLang refuses the spec when its own version
+differs. Do not probe the installed SGLang to support older ones: no `hasattr` or
+`try: import ... except ImportError` on SGLang names, no `"new.py|old.py"` paths
+and no second digest for an older SGLang. When SGLang changes, replace the old
+code.
+
 The package reads SGLang by name, so an SGLang refactor can break it.
 `test/unit/test_contract.py` checks every declaration below statically, against
 the installed SGLang:
@@ -125,15 +135,18 @@ the installed SGLang:
   absent.
 - Code that mirrors an SGLang function is listed in `SGLANG_MIRRORS` with the
   digest of the SGLang code. When the digest check fails, read the SGLang change
-  and update the copy before you update the digest.
+  and update the copy before you update the digest. Do not add new mirrors: every
+  SGLang change to a mirrored function needs a manual re-pin here. Add a binding
+  in SGLang instead (an entry point the package calls, or a view of the state it
+  reads), and replace existing mirrors the same way. The Kimi K3.1 DFlash round
+  is the example: sgl-project/sglang#56126 and #160.
 - Code moved out of SGLang is listed in `SGLANG_MOVED` the same way. The check
   applies while SGLang still has the original and retires once SGLang deletes
   it.
 - A DFlash runtime lists the worker names it binds in `DFLASH_BINDINGS`, which
   SGLang's binding must provide, and sets `DFLASH_GUARDS = {}`.
-- CI runs these checks only against the pinned SGLang (`SGLANG_COMMIT`), and
-  skips those whose SGLang side it lacks. When you change a binding that only
-  SGLang `main` has, also run `test/unit/test_contract.py` against SGLang `main`.
+- CI runs these checks against SGLang `main`, so a change that needs a new
+  SGLang binding merges after the SGLang PR.
 
 ### Where a path runs
 
@@ -250,9 +263,8 @@ flowchart LR
 - Keep this repository's `main` working with SGLang `main` at every step. To
   replace an interface: add the new one in SGLang, move this package to it, then
   remove the old one.
-- The CPU unit tests run against the SGLang commit pinned as `SGLANG_COMMIT` in
-  `.github/workflows/unit-test.yml`. A read that the pinned SGLang lacks must be
-  optional or skipped by name. Moving the pin is a PR of its own.
+- The CPU unit tests also run against SGLang `main`
+  (`.github/workflows/unit-test.yml`).
 - Nightly SGLang images take this repository's `main` as of their build; SGLang
   release images record the Mega commit they were validated with. A Mega PR
   needs no Docker change.
@@ -302,7 +314,7 @@ checks must pass as well; they are not tests.)
 | Location | `test/unit/` | `test/e2e/` |
 | Runs on | this repository's CI, CPU only | SGLang's GPU CI |
 | Started by | every push to a PR | a `run-ci-sglang:<model>` or `run-ci-sglang` label (see below) |
-| SGLang | the pinned `SGLANG_COMMIT` | SGLang `main` |
+| SGLang | SGLang `main` | SGLang `main` |
 
 Do not add tests under `test/kernels/`; those are legacy standalone kernel tests
 outside CI. Test a kernel through the unit tests of the code around it and

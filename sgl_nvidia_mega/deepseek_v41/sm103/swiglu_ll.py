@@ -34,7 +34,7 @@
 #
 # The epilogue is FlashInfer's LowLatencyBlockscaledGemmKernel.epilog_warp
 # (flashinfer/gemm/kernels/cute_dsl/low_latency_blockscaled_gemm.py, flashinfer-python
-# 0.7.3) up to its split-K reduction; what follows the reduction is new.
+# 0.7.6.post1) up to its split-K reduction; what follows the reduction is new.
 
 """The shared expert's gate_up on the low-latency MXFP8 GEMM, writing SwiGLU.
 
@@ -77,6 +77,8 @@ from typing import Optional
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
+import flashinfer.cute_dsl.utils as fi_cute_utils
+import flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm as fi_ll_gemm
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.nvgpu import tcgen05
@@ -97,28 +99,14 @@ from sgl_nvidia_mega.common.sync import _asm
 
 TILE_M = 128  # weight rows per CTA: 64 gate + 64 up
 HALF = TILE_M // 2
-SF_VEC = 32  # MXFP8 block
-# the 128x4 scale atom: 128 rows x 4 scale columns
-SF_ATOM_ROWS, SF_ATOM_COLS = 128, 4
-
-
-# --------------------------------------------------------------------- weight layout
-
-
-def _unswizzle_128x4(scale: torch.Tensor, n: int, k_sf: int) -> torch.Tensor:
-    """FlashInfer's 128x4-swizzled UE8M0 bytes as [n, k_sf] rows (n % 128 == 0)."""
-    s = scale.reshape(-1).view(torch.uint8)
-    if s.numel() < n * k_sf:
-        raise ValueError(f"{s.numel()} scale bytes, the 128x4 layout needs {n * k_sf}")
-    s = s[: n * k_sf]
-    s = s.view(n // 128, k_sf // 4, 32, 4, 4)  # (row block, col block, r32, r4, c4)
-    return s.permute(0, 3, 2, 1, 4).reshape(n, k_sf)
-
-
-def _swizzle_128x4(linear: torch.Tensor) -> torch.Tensor:
-    n, k_sf = linear.shape
-    s = linear.view(n // 128, 4, 32, k_sf // 4, 4)
-    return s.permute(0, 3, 2, 1, 4).reshape(-1).contiguous()
+from sgl_nvidia_mega.deepseek_v41.sm103.mxfp8_ll import (
+    SF_ATOM_COLS,
+    SF_ATOM_ROWS,
+    SF_VEC,
+    _swizzle_128x4,
+    _unswizzle_128x4,
+    scale_layout,
+)
 
 
 def _tiles(n: int) -> int:
@@ -171,14 +159,6 @@ def limit_bits(limit: float) -> int:
             .item()
         )
         & 0xFFFF
-    )
-
-
-def scale_layout(rows: int, inter: int) -> tuple[int, int]:
-    """(padded rows, padded scale columns) of FlashInfer's 128x4 scales for [rows, I]."""
-    return (
-        -(-rows // SF_ATOM_ROWS) * SF_ATOM_ROWS,
-        -(-(inter // SF_VEC) // SF_ATOM_COLS) * SF_ATOM_COLS,
     )
 
 
@@ -317,6 +297,7 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
         limit: int,
         quant: bool = False,
         inter: int = 0,
+        q_stride: int = 0,
         q_address: int = 0,
         sf_address: int = 0,
         early_release: bool = False,
@@ -329,12 +310,16 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
             raise ValueError("no bias or output scale with the fold")
         if inter <= 0 or inter % SF_VEC:
             raise ValueError("the fold takes I % 32 == 0")
+        q_stride = q_stride or inter
+        if q_stride < inter or q_stride % 16:
+            raise ValueError("q_stride must be >= inter and 16-byte aligned")
         if quant and (q_address % 16 or sf_address % 16):
             raise ValueError("quant: 16-byte aligned buffers")
         self.limit = limit
         self.early_release = early_release
         self.quant = quant
         self.inter = inter
+        self.q_stride = q_stride
         self.q_address = q_address
         self.sf_address = sf_address
         self.last_m = -(-inter // HALF) - 1
@@ -443,6 +428,10 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
             if k_tile_count == 0:
                 tDrAcc.fill(0.0)
 
+        # publishes the retired tcgen05.ld to the MMA warp's TMEM dealloc. FlashInfer
+        # 0.7.6's helpers are looked up when the kernel is traced (the spec admits only
+        # that GEMM), so importing this module does not need them.
+        fi_ll_gemm._tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(tmem_alloc_result_bar)
 
         m_base = work_tile_info.M_idx * self.cta_m
@@ -477,7 +466,7 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
                             cutlass.Int32(peer),
                         )
 
-            cute.arch.mbarrier_wait(mailbox_mbar, 0)
+            fi_cute_utils.mbarrier_wait_acquire_cluster(mailbox_mbar, cutlass.Int32(0))
 
             my_shard_start = split_rank * shard_ept
             for s in range(self.split_k - 1):
@@ -504,7 +493,10 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
 
         if split_rank == 0:
             if cutlass.const_expr(self.split_k > 1):
-                cute.arch.mbarrier_wait(gather_bar, 0)
+                # the peers' st.async complete it, as the mailbox's
+                fi_cute_utils.mbarrier_wait_acquire_cluster(
+                    gather_bar, cutlass.Int32(0)
+                )
             cute.arch.barrier(barrier_id=14, number_of_threads=128)
             self.swiglu_tile(
                 tile, mC_mnl, work_tile_info.M_idx, work_tile_info.N_idx, epi_tid
@@ -567,7 +559,7 @@ class SwigluLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel):
                 first_of_block = (epi_tid % 8) == 0
                 if token < rows:
                     _st_global_u32(
-                        Int64(self.q_address) + Int64(token * self.inter + h_col),
+                        Int64(self.q_address) + Int64(token * self.q_stride + h_col),
                         (fp8_lo & Uint32(0xFFFF))
                         | ((fp8_hi & Uint32(0xFFFF)) << Uint32(16)),
                     )

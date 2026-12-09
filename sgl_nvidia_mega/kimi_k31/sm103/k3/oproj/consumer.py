@@ -122,12 +122,19 @@ class OprojConsumer:
         groups=4,
         twoshot=False,
         deadline_ns=0,
+        fence=True,
     ):
         if not 0 <= nb <= 8:
             raise ValueError("Output-projection AttnRes supports zero to eight blocks")
         self.nb, self.has_delta = nb, has_delta
         self.groups, self.twoshot = groups, twoshot
         self.deadline_ns = deadline_ns
+        # ``fence`` False (the fused TP16 kernel): the re-arms keep their place and every
+        # re-arming thread (every poll group) fences them only where the consumer also
+        # publishes x_moe, as the vLLM InferenceX c1 image's consumer does; without x_moe
+        # the slot's next remote write follows this grid's completion through the
+        # successors' griddepcontrol.wait (common/mailbox.py).
+        self.fence = fence
         self.kpre = 1 << max(0, (2 * nb - 1).bit_length())
         self.npost = 4 if nb > 0 else 1
 
@@ -317,7 +324,11 @@ class OprojConsumer:
             for r in cutlass.range_constexpr(self.slots(mailbox.shape[0])):
                 if r < count:
                     self.rearm_slot(mailbox, first + r, token, h)
-            rearm_fence()
+            # These threads arrived on barrier 2 before their re-arms, so group 0's x_moe
+            # publish is not ordered after them: with x_moe they fence their own re-arms
+            # (off the critical path; common/mailbox.py).
+            if cutlass.const_expr(self.fence or xmoe is not None):
+                rearm_fence()
         else:
             if cutlass.const_expr(self.twoshot):
                 recv, gather_mc, me = args[11:14]
@@ -368,7 +379,8 @@ class OprojConsumer:
             store_words(at(prefix, token, h), words)
             for r in cutlass.range_constexpr(min(S, mailbox.shape[0])):
                 self.rearm_slot(mailbox, r, token, h)
-            cute.arch.fence_acq_rel_gpu()  # orders the re-arms (common/mailbox.py)
+            if cutlass.const_expr(self.fence or xmoe is not None):
+                cute.arch.fence_acq_rel_gpu()  # orders the re-arms (common/mailbox.py)
             self.wait_exchange(bars.iterator + 1)
             if tid < self.npost:
                 sums = [Float32(0)] * 4
@@ -433,16 +445,24 @@ class OprojConsumer:
 
 
 class OprojFused:
+    """TP16 B<=8 producer + consumer in one grid. The producer stages x in shared
+    memory; at B4 / B8 the last publish's storing threads arrive on a named barrier and
+    the last poll group's last warp, idle after its polls, fences for them (NVIDIA
+    #192's DRAIN); the consumer fences its re-arms only when it publishes x_moe."""
+
+    DRAIN_BARRIER = 5  # 0: sync_threads, 1: group 0, 2: every group
+    THREADS = 512
+
     def __init__(self, nb, *, has_delta=True):
-        self.producer = OprojProducer(768, staged_blocks=0)
+        self.producer = OprojProducer(768, staged_blocks=0, x_shared=True)
         # TP16 requires prefix/blocks to be ready at launch.
-        self.consumer = OprojConsumer(nb, has_delta=has_delta)
+        self.consumer = OprojConsumer(nb, has_delta=has_delta, fence=False)
 
     @cute.jit
     def __call__(self, *args):
         if cutlass.const_expr(args[0].shape[0] > 8):
             raise ValueError("The selected fused schedule supports B1..8")
-        launch(self.kernel, args, (8, 14, 1), 512, 8, min_blocks_per_mp=1)
+        launch(self.kernel, args, (8, 14, 1), self.THREADS, 8, min_blocks_per_mp=1)
 
     @cute.kernel
     def kernel(self, args):
@@ -464,6 +484,22 @@ class OprojFused:
         if group0:
             maximum, exponent_sum, qpart = self.consumer.pre(state, rank, rows[9], mix)
         self.producer.compute(args, smem, weights, cta, False)
+        _, _, ng = self.producer.schedule(x.shape[0])
+        if cutlass.const_expr(ng != 1):
+            raise ValueError("the fused schedule publishes all of B1..8 in one group")
+        drain: cutlass.Constexpr = x.shape[0] % 4 == 0  # whole publishing warps
+        publishers: cutlass.Constexpr = 8 * x.shape[0]
+        drainers: cutlass.Constexpr = publishers + 32
+        if cutlass.const_expr(drain):  # noqa: SIM102
+            if tid < publishers:
+                if active:
+                    named_barrier(self.DRAIN_BARRIER, drainers, arrive=True)
+                else:
+                    cute.arch.fence_acq_rel_gpu()
         if active:
             block_mix = (mix, maximum, exponent_sum, qpart)
             self.consumer.post(rows, state, block_mix, rank, cluster)
+        if cutlass.const_expr(drain):  # noqa: SIM102
+            if active & (tid >= self.THREADS - 32):
+                named_barrier(self.DRAIN_BARRIER, drainers)
+                cute.arch.fence_acq_rel_gpu()

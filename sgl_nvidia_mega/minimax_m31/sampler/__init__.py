@@ -134,7 +134,7 @@ def head_reason(lm, *, gamma: int, world: int) -> str:
     rank (checked at the draft spec's build, before the LM head is attached)."""
     from sglang.srt.models.dspark import VanillaMarkov
 
-    from sgl_nvidia_mega.minimax_m31.sm103.draft import markov
+    from sgl_nvidia_mega.minimax_m31.kernels import markov
 
     head = lm.markov_head
     if head is None:
@@ -293,7 +293,7 @@ def prebuild(
     head cannot run the chain."""
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_nvidia_mega.minimax_m31.sm103.draft import markov
+    from sgl_nvidia_mega.minimax_m31.kernels import markov
 
     group = get_parallel().tp_group
     world, rank = group.world_size, group.rank_in_group
@@ -356,7 +356,7 @@ def _on_every_rank(cpu_group, step, what: str):
     no rank waits in a collective the others left."""
     if cpu_group is None:
         return step()
-    from sgl_nvidia_mega.minimax_m31.sm103 import host
+    from sgl_nvidia_mega.minimax_m31.kernels import host
 
     return host.agree(cpu_group, step, what)
 

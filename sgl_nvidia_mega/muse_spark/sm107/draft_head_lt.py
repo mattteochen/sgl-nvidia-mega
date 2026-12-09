@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Component ``draft_head_lt`` (env ``MUSE_VR_DRAFT_HEAD_LT=1``, default off; needs ``gemm_lt`` engaged).
 
-The DFlash draft projects its hiddens onto the target head's vocabulary shard in ``models/dflash.py``
+The DFlash draft projects its hiddens onto the target head's vocabulary shard in ``speculative/dflash_candidate_topk.py``
 ``_project_candidate_logits``: for a dense head, ``torch.matmul(hidden.to(w.dtype), w[:num_org].T)``. In SGLang 306ccf6
 that GEMM does not go through SGLang's bf16 dispatch, so ``gemm_lt``'s entries never reach it (later SGLang runs it
 through the dispatch when its cutedsl or gemv backend is selected; this component takes the call either way). For each entry of
@@ -26,18 +26,21 @@ from sgl_nvidia_mega.muse_spark.components import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/models/dflash.py": ("_project_candidate_logits",),
+    "srt/speculative/dflash_candidate_topk.py": ("_project_candidate_logits",),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
 # The dense branch this component replaces, hidden @ w[:num_org].T (SGLang may run it through its bf16 dispatch, which the
 # component's fixed cuBLASLt entries bypass; the split-K head branch before it is gfx1250's)
 SGLANG_MIRRORS = {
-    "srt/models/dflash.py:_project_candidate_logits": "7bb97346a98d9369",
+    # sgl-project/sglang#55936 moves it out of models/dflash.py unchanged
+    "srt/speculative/dflash_candidate_topk.py:_project_candidate_logits": (
+        "e337f24566f91026"
+    ),
 }
 
 
 NAME = "draft_head_lt"  # env MUSE_VR_DRAFT_HEAD_LT
-TARGET = "sglang.srt.models.dflash._project_candidate_logits"
+TARGET = "sglang.srt.speculative.dflash_candidate_topk._project_candidate_logits"
 _state: dict = {"rules": ()}
 
 

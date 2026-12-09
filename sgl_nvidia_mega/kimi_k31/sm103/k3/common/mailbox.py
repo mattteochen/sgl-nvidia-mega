@@ -29,6 +29,10 @@ SENTINEL = 0x80000000
 # kernel completes, and the slot's next remote write follows that completion through the successors'
 # griddepcontrol.wait chain; this holds for every batch and TP. Measured against the fence right after the
 # re-arms: Rubin TP8 c1 +1.24 %, GB300 TP16 c1 mean TPOT -0.39 %.
+# The fused TP16 o-projection (oproj/consumer.py, ``fence=False``) fences its re-arms only where it publishes
+# x_moe, in every re-arming thread: x_moe hands the MoE front its input before this grid completes, so the
+# slot's next remote write (a peer's next o-projection, behind the MoE) no longer follows this grid's
+# completion; without x_moe it does, through the successors' griddepcontrol.wait.
 # RouteSitu does not fence: its slots' next writer (the next layer's front GEMM) follows its completion.
 # Slot reuse is not always two layers apart: layers 92 and 0 share o_proj parity 0, and AttnRes's
 # tail_box.out is a single slot.

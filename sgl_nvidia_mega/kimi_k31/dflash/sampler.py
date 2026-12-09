@@ -8,11 +8,10 @@ from __future__ import annotations
 
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "srt/sampling/sampling_batch_info.py": (
-        "facts",
-        "all_greedy",
+    "srt/kernel_plugins/nvidia/kimi_k31_dflash_binding.py": (
+        "sampling_params",
         "temperatures",
-        "top_ks",
+        "greedy_mask",
     ),
 }
 # SGLang code moved here (test/unit/test_contract.py): while SGLang still defines it,
@@ -27,9 +26,13 @@ SGLANG_MOVED = {
 class MegakernelSelectorDraftSampler:
     """The NVIDIA megakernel head proposes inside the draft forward."""
 
-    def __init__(self, *, head, out, candidate_out, q_out, sampling_enabled):
+    def __init__(
+        self, *, head, out, candidate_out, q_out, sampling_enabled, sampling_params
+    ):
         self.out, self.candidate_out, self.q_out = out, candidate_out, q_out
         self.sampling_enabled = sampling_enabled
+        # DFlashBinding.sampling_params: a sampled round's per-request parameters
+        self._sampling_params = sampling_params
         # Staging goes to the megakernel head's own buffers, not ones sized here.
         self.max_bs = None
         self._head = head
@@ -38,7 +41,8 @@ class MegakernelSelectorDraftSampler:
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         if not self.sampling_enabled:
             return
-        if _is_all_greedy(sampling_info):
+        params = self._sampling_params(sampling_info, bs)
+        if params is None:
             if not self._staged_greedy:
                 self._head.stage_draft_head_sampling(
                     temperatures=None, greedy_mask=None
@@ -46,14 +50,9 @@ class MegakernelSelectorDraftSampler:
                 self._staged_greedy = True
             return
         self._head.stage_draft_head_sampling(
-            temperatures=sampling_info.temperatures.view(-1)[:bs],
-            greedy_mask=(sampling_info.top_ks <= 1).view(-1)[:bs],
+            temperatures=params.temperatures, greedy_mask=params.greedy_mask
         )
         self._staged_greedy = False
 
     def __call__(self, hidden_states, input_ids):
         pass
-
-
-def _is_all_greedy(sampling_info) -> bool:
-    return sampling_info is None or sampling_info.facts.all_greedy

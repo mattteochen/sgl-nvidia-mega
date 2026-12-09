@@ -67,10 +67,22 @@ def stealing(batch):
     return batch > 8 and bool(batch_table("9-64:1").get(batch, 0))
 
 
+# In-kernel prefetch table: [0] = rows, then (address, bytes) rows.
+AHEAD_ROWS = 16
+
+
 @functools.cache
 @compile_factory
 def compile_experts(
-    tp, experts, batch, grid, device, publish=False, *knobs, activation_floor=None
+    tp,
+    experts,
+    batch,
+    grid,
+    device,
+    publish=False,
+    *knobs,
+    activation_floor=None,
+    ahead=False,
 ):
     """Only code and geometry are cached; no owner tensors or descriptors. ``knobs``:
     (B<=8 stream, pregrouped, steal, B8 plan)."""
@@ -88,6 +100,7 @@ def compile_experts(
         steal,
         activation_floor=activation_floor,
         planned=planned,
+        ahead=ahead,
     )
     flat = lambda n, dtype=c.Uint8, align=16: fake((n,), (1,), dtype, align)
     box = (c.Int64(0), c.Int32(0), c.Int32(0)) if publish else ()
@@ -100,7 +113,9 @@ def compile_experts(
     out = flat(batch * 16 * (1 if publish else 3584), c.BFloat16)
     maps = flat(768 if moe.paired else 256, align=64)
     tensors = (x, ids, maps, *scales, flat(moe.workspace_bytes), out)
-    scalars = (c.Int32(batch), *map(c.Float32, (4, 25, 0)), *box)
+    scalars = (c.Int32(batch), *map(c.Float32, (4, 25, 0.25, 0.04)), *box)
+    if ahead:
+        scalars += (fake((1 + 2 * AHEAD_ROWS,), (1,), c.Int64, 16),)
     with torch.accelerator.device_index(device):
         return cached_compile(moe, *tensors, *scalars, make_fake_stream())
 
@@ -182,7 +197,8 @@ class PersistentExperts:
         self.activation_floor = False if activation_floor is None else activation_floor
         sms = torch.cuda.get_device_properties(self.device).multi_processor_count
         self.grid, self.grids = device_grids(self.tp, sms)
-        scalars = (beta, linear_beta, 0)
+        # SiTU's parameters and their FP32 reciprocals (vLLM f4c96184 experts_runtime.py).
+        scalars = (beta, linear_beta, 1 / beta, 1 / linear_beta)
         self.scalars = tuple(map(c.Float32, scalars))
         # The experts kernel uses maps 0-1 (L2 promotion on w13); the TP8 B1 cluster
         # experts use maps 2-4 (w13, w2 two-chunk and one-chunk boxes, promoted); TP8
@@ -211,6 +227,9 @@ class PersistentExperts:
         self.views = (to_cute(self.maps[:256], 64), *scales)
         self.all_maps = to_cute(self.maps, 64)  # TP8 FC2 pairs: maps 0-5
         self.prepared = {}
+        # the next layer's prefetch table for the in-kernel prefetch (filled by the owner once the next
+        # layer's weights exist), or None; every batch takes it.
+        self.ahead = None
 
     def prepare(
         self, batch, buffers, out, publish=(), planned=False, twoshot=False, early=False
@@ -233,7 +252,11 @@ class PersistentExperts:
         args: tuple = (batch, self.grid_for(batch), self.device.index, mode)
         args += (streamed(batch), grouped, stealing(batch), planned_b8)
         code = compile_experts(
-            self.tp, self.experts, *args, activation_floor=self.activation_floor
+            self.tp,
+            self.experts,
+            *args,
+            activation_floor=self.activation_floor,
+            ahead=self.ahead is not None,
         )
         # CTAs wait on other clusters' partials: the whole grid must be resident.
         check_residency(code, self.device.index, args[1], 384, "Kimi K3 MoE experts")
@@ -281,5 +304,6 @@ class PersistentExperts:
         if group is not None and not group[2]:
             self.launch_group(ids, group)
         args = (source, tensor(ids), maps, *self.views[1:], workspace, output)
-        code(*args, c.Int32(batch), *self.scalars, *box, stream(self.device))
+        ahead = () if self.ahead is None else (to_cute(self.ahead, 16),)
+        code(*args, c.Int32(batch), *self.scalars, *box, *ahead, stream(self.device))
         return out

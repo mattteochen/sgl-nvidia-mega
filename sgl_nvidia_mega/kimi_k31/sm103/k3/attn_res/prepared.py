@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 """Prepared seven-CTA AttnRes consumers for ordinary or Lamport mailbox input."""
 
+import logging
 from functools import cache
 from typing import Any
 
@@ -22,9 +23,12 @@ from ..common.host import (
 from .aux import AuxMixture
 from .kernel import ClusterAttnRes
 
-# Side-stream aux mixtures not yet joined (their done events). AuxMixture reads the prefix and
-# block rows its consumer just wrote; the next writer of those rows (the next consumer, or the
-# o-proj's fused post-attention AttnRes) must wait for them (``join_aux``).
+logger = logging.getLogger(__name__)
+
+# Side-stream aux mixtures not yet joined (their done events). AuxMixture reads only its own aux
+# row (the consumer's copy of the updated prefix row) and saved blocks that no later layer of the
+# step rewrites (block writes go to index >= the reader's block count), so nothing in the step
+# waits for it; the step joins them at its end (``join_aux``), before the draft reads the aux rows.
 _PENDING_AUX: list = []
 
 
@@ -59,7 +63,6 @@ def compile_consumer(
     arch,
     deadline_ns,
     aux=False,
-    mixture=False,
 ):
     kernel = ClusterAttnRes(
         nb,
@@ -68,7 +71,6 @@ def compile_consumer(
         write=write,
         final=final,
         deadline_ns=deadline_ns,
-        aux_mixture=mixture,
     )
     args = _consumer_args(slots, cap, aux)
     return cached_compile(
@@ -79,7 +81,7 @@ def compile_consumer(
 @cache
 @compile_factory
 def compile_aux_mixture(nb, slots, cap, arch):
-    """``AuxMixture`` alone (score + combine) over a consumer's argument list."""
+    """``AuxMixture`` alone over a consumer's argument list."""
     args = _consumer_args(slots, cap, True)
     return cached_compile(
         AuxMixture(nb), *args, make_fake_stream(), options=f"--gpu-arch={arch}"
@@ -101,11 +103,9 @@ class PreparedAttnRes:
             None  # (plain, ring) AuxMixture codes when it runs on a side stream
         )
 
-    def _compile(self, slots, cap, aux=False, mixture=False):
+    def _compile(self, slots, cap, aux=False):
         arch = architecture(self.device)
-        return compile_consumer(
-            *self.key, slots, cap, arch, self.deadline_ns, aux, mixture
-        )
+        return compile_consumer(*self.key, slots, cap, arch, self.deadline_ns, aux)
 
     @classmethod
     def for_target(cls, target, *, deadline_ns, final=False, has_delta=True):
@@ -127,21 +127,25 @@ class PreparedAttnRes:
         self.ring = self._compile(*shape), to_cute(mailbox), shape
 
     def bind_aux(self):
-        """Variants that also store the DFlash capture layer's aux row: the stock FP32 aux mixture
-        (AuxMixture) of the updated prefix row and the saved blocks. With saved blocks the mixture runs
-        on a side stream after the main kernel, since the next in-projection does not read it; it is
-        joined (``join_aux``) before the next writer of the rows it reads (the o-proj's fused AttnRes,
-        the next consumer) and at the end of the step. Same kernels and inputs: bitwise."""
+        """Variants that also store the DFlash capture layer's aux row: the updated prefix row, which
+        with saved blocks becomes the stock FP32 aux mixture (AuxMixture) of that row and the blocks.
+        The mixture runs on a side stream after the main kernel, since nothing in the step reads it,
+        and is joined at the end of the step (``join_aux``). Same arithmetic as the stock mixture:
+        bitwise."""
         side = self.key[0] > 0
         arch, ring, side_ring = architecture(self.device), None, None
         if self.ring is not None:
             slots, cap = self.ring[2]
-            ring = self._compile(slots, cap, True, True)
+            ring = self._compile(slots, cap, True)
             if side:
                 side_ring = compile_aux_mixture(self.key[0], slots, cap, arch)
-        self.aux = self._compile(0, 0, True, True), ring
+        self.aux = self._compile(0, 0, True), ring
         if side:
             self.aux_side = compile_aux_mixture(self.key[0], 0, 0, arch), side_ring
+            logger.info(
+                "NVIDIA megakernel: aux mixture nb %d: one launch on the side stream, joined at step end",
+                self.key[0],
+            )
 
     def run_ring(self, prefix, blocks, out, aux=None):
         code = self.ring[0] if aux is None else self.aux[1]
@@ -155,7 +159,6 @@ class PreparedAttnRes:
 
     def _launch(self, code, source, prefix, blocks, out, aux=None, side=None):
         main = torch.cuda.current_stream(self.device)
-        join_aux(main)  # this launch rewrites the rows an earlier side mixture reads
         rows = (prefix, blocks, out) + (() if aux is None else (aux,))
         prefix, blocks, view, *aux = map(dynamic_view, rows)
         args = *self.views, view, *self.eps, *aux

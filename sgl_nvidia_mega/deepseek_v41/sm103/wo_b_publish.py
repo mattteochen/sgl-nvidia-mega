@@ -37,7 +37,7 @@
 # reads SGLang's Fp8LinearMethod (weight [N, K], weight_scale_inv_swizzled) instead.
 # The epilogue is FlashInfer's LowLatencyBlockscaledGemmKernel.epilog_warp
 # (flashinfer/gemm/kernels/cute_dsl/low_latency_blockscaled_gemm.py,
-# flashinfer-python 0.7.0.post1) with the publish added.
+# flashinfer-python 0.7.6.post1) with the publish added.
 
 """DSV4.1 attention output projection that publishes into the mHC all-reduce.
 
@@ -93,6 +93,8 @@ from typing import Optional
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
+import flashinfer.cute_dsl.utils as fi_cute_utils
+import flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm as fi_ll_gemm
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.nvgpu import tcgen05
@@ -311,9 +313,6 @@ class PublishingLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel)
         for i in range(cute.size(tDpredC)):
             tDpredC[i] = cute.elem_less(tDcC[i], mC_mnl.shape)
 
-        if cutlass.const_expr(self.use_scale):
-            scale_value = mScale[0].to(self.acc_dtype)
-
         if cutlass.const_expr(self.use_bias):
             gBias_mnl = cute.local_tile(
                 mBias_mnl, (self.cta_m, self.cta_n), (None, None, None)
@@ -334,7 +333,13 @@ class PublishingLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel)
             ]
             tDrBias = cute.make_rmem_tensor(epi_frag_shape, self.bias_dtype)
             tDrBiasAcc = cute.make_rmem_tensor(epi_frag_shape, self.acc_dtype)
+
+        # the scale and the bias are read after the B-load warp's programmatic grid wait
+        if cutlass.const_expr(self.use_scale or self.use_bias):
             cute.arch.mbarrier_wait(tma_epilog_full_bar, 0)
+        if cutlass.const_expr(self.use_scale):
+            scale_value = mScale[0].to(self.acc_dtype)
+        if cutlass.const_expr(self.use_bias):
             cute.basic_copy_if(tDpredC, tDgBias, tDrBias)
             tDrBiasAcc.store(tDrBias.load().to(self.acc_dtype))
 
@@ -354,6 +359,10 @@ class PublishingLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel)
             if k_tile_count == 0:
                 tDrAcc.fill(0.0)
 
+        # publishes the retired tcgen05.ld to the MMA warp's TMEM dealloc. FlashInfer
+        # 0.7.6's helpers are looked up when the kernel is traced (the spec admits only
+        # that GEMM), so importing this module does not need them.
+        fi_ll_gemm._tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(tmem_alloc_result_bar)
 
         elems_per_thread = self._mailbox_elems_per_thread
@@ -401,7 +410,7 @@ class PublishingLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel)
                             cutlass.Int32(peer),
                         )
 
-            cute.arch.mbarrier_wait(mailbox_mbar, 0)
+            fi_cute_utils.mbarrier_wait_acquire_cluster(mailbox_mbar, cutlass.Int32(0))
 
             my_shard_start = split_rank * shard_ept
             for s in range(self.split_k - 1):

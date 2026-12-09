@@ -53,8 +53,30 @@ def _gather(values):
 def test_the_draft_hop_builds_the_collapse_only_when_asked(final_collapse):
     made = []
 
-    def mailbox(stage, top_k, group, deadline_s, max_rows, final_collapse=False):
-        made.append(final_collapse)
+    def mailbox(
+        stage,
+        top_k,
+        group,
+        deadline_s,
+        max_rows,
+        *,
+        final_collapse=False,
+        early_trigger=False,
+        hop_b_start_trigger=False,
+        publish_trigger_max_rows=0,
+        mbarrier_exchange=False,
+        tp8_cluster_tuning=False,
+    ):
+        made.append(
+            (
+                final_collapse,
+                early_trigger,
+                hop_b_start_trigger,
+                publish_trigger_max_rows,
+                mbarrier_exchange,
+                tp8_cluster_tuning,
+            )
+        )
         return SimpleNamespace(capacity=max_rows)
 
     group = SimpleNamespace(world_size=8, device_group=None, cpu_group=None)
@@ -71,7 +93,7 @@ def test_the_draft_hop_builds_the_collapse_only_when_asked(final_collapse):
         hop, why = draft_hop.build(
             [stage], deadline_s=1.0, max_rows=48, final_collapse=final_collapse
         )
-    assert why == "" and made == [final_collapse]
+    assert why == "" and made == [(final_collapse, False, False, 0, False, False)]
     assert hop.final_collapse is final_collapse
 
 

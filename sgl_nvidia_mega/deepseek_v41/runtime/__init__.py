@@ -31,6 +31,7 @@ DEFAULT_ON_SLOTS = (
     "shared_fold",
     "shared_fold_quant",
     "shared_fold_early_release",
+    "shared_down_ll",
     "prologue_fork",
     "hc_coeff_fused",
     "markov_lowlat",
@@ -41,7 +42,9 @@ DEFAULT_ON_SLOTS = (
     "draft_stage0_table",
     "engram_publish",
     "attn_indexer_logits_q6",
+    "gemm2_k128_3cta",
     "gemm2_reg_pool",
+    "hop_b_quad_trigger",
     "markov_shard_logits",
     "target_lm_head_xload",
     # measured in the full batch-1 stack at attention TP8 (TP8_DEFAULT_SLOTS)
@@ -62,6 +65,9 @@ DEFAULT_ON_SLOTS = (
     "wo_b_publish_split",
     "moe_balanced",
     "attn_core_lean",
+    "attn_core_lean_window_split",
+    "hop_final_collapse",
+    "hop_tp8_cluster",
 )
 # Default-on slots a default start takes at attention TP8 (8 local heads) only: at
 # attention TP4 (16 local heads) the group measured about 70 us per step slower served at
@@ -76,6 +82,7 @@ TP8_DEFAULT_SLOTS = frozenset(
         "draft_stage0_first",
         "draft_embed",
         "draft_final_collapse",
+        "hop_tp8_cluster",
     }
 )
 TP8_LOCAL_HEADS = 8
@@ -97,7 +104,9 @@ NUMERICS_CHANGE_SLOTS = frozenset(
         "draft_shared_ll",
         "wo_b_publish_split",
         "attn_core_lean",
+        "attn_core_lean_window_split",
         "hop_final_collapse",
+        "hop_tp8_cluster",
         "moe_balanced",
     }
 )
@@ -314,9 +323,7 @@ DRAFT_SLOTS = frozenset(
 # L2 round trip for x, not several (bitwise: the same shared bytes, MMAs and order)
 OPT_IN_SLOTS = (
     "hop_b_cap16",
-    "hop_b_quad_trigger",
     "lm_head_pinned_tactic",
-    "hop_final_collapse",
     "draft_lm_head_mxfp8",
 )
 # Hardware covered only when listed in the same variable (sm148: the 148 SMs of a B300,
@@ -396,6 +403,7 @@ def slot_reasons() -> list[str]:
         ("shared_fold", "shared_ll"),
         ("shared_fold_quant", "shared_fold"),
         ("shared_fold_early_release", "shared_fold_quant"),
+        ("shared_down_ll", "shared_fold_quant"),
         ("gate_wide", "gate"),
         ("gate_route", "gate"),
         ("gate_route_quant", "gate_route"),
@@ -415,6 +423,7 @@ def slot_reasons() -> list[str]:
         ("hop_b_cap16", "hop_b_wide"),
         ("hop_b_quad_trigger", "hop_b"),
         ("hop_mbar", "hop_a"),
+        ("hop_tp8_cluster", "hop_a"),
         ("hop_final_collapse", "hop_b"),
         ("draft_lm_head", "markov"),
         ("target_lm_head_mxfp8", "target_lm_head"),
@@ -457,10 +466,12 @@ def slot_reasons() -> list[str]:
         ("attn_core_lean", "attn"),
         ("attn_core_lean", "swapab_h8"),
         ("attn_core_lean", "wo_a_g1"),
+        ("attn_core_lean_window_split", "attn_core_lean"),
         ("wo_b_publish_split", "hop_a"),
         ("engram_publish", "engram"),
         ("moe_balanced", "moe"),
         ("attn_indexer_logits_q6", "attn_indexer"),
+        ("gemm2_k128_3cta", "gemm2_pipe"),
         ("gemm2_reg_pool", "gemm2_pipe"),
         ("target_lm_head_xload", "target_lm_head_mxfp8"),
     ):
@@ -559,6 +570,10 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
             slot.shared is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
+        "shared_down_ll": any(
+            slot.shared is not None and slot.shared.down_ll_weight is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
         "engram": bound["engram"].prefetch is not None,
         # slot engram_publish: the prefetch built on the mailbox exchange
         "engram_publish": getattr(bound["engram"].prefetch, "exchange", None)
@@ -581,6 +596,11 @@ def built_slots(slots: dict, bound: dict, facts: Any) -> dict[str, bool]:
         # slot gate_route_early: a layer's router GEMM built to release the top-k early
         "gate_route_early": any(
             getattr(slot, "router", None) is not None
+            for slot in getattr(bound["moe"], "slots", {}).values()
+        ),
+        # slot gemm2_k128_3cta: 256-thread 3-CTA/SM K=128 dynamic routed GEMM2
+        "gemm2_k128_3cta": any(
+            getattr(slot.gemm, "gemm2_k128", None) is not None
             for slot in getattr(bound["moe"], "slots", {}).values()
         ),
         # slot gemm2_pipe: a layer's GEMM2 on the pipelined build
@@ -697,6 +717,7 @@ def build(model, ctx):
         and all(w in hop.rows for w in hop.hop_b_rows),
         "hop_b_quad_trigger": bound["boundary"].hop_b,
         "hop_mbar": facts.hop_a,
+        "hop_tp8_cluster": bool(hop is not None and hop.tp8_cluster_tuned),
         "hop_final_collapse": bound["boundary"].final_collapse,
         # step-head work that needs no build: on when requested
         "sched_ahead": "sched_ahead" in SLOTS,
@@ -749,6 +770,10 @@ def build(model, ctx):
         and any(
             a.chain is not None and a.chain[1].q_cluster
             for a in bound["attention"].values()
+        ),
+        "attn_core_lean_window_split": (
+            "attn_core_lean_window_split" in SLOTS
+            and any(a.core_lean for a in bound["attention"].values())
         ),
         "attn_index_q_first": any(
             a.chain is not None

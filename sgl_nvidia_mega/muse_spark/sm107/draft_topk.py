@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Component ``draft_topk`` (env ``MUSE_VR_DRAFT_TOPK=1``, default off).
 
-The DFLASH candidate selector (``candidate_topk`` in ``models/dflash.py``) takes the top-k of the draft head's logits per
+The DFLASH candidate selector (``candidate_topk`` in ``speculative/dflash_candidate_topk.py``) takes the top-k of the draft head's logits per
 draft position with ``radix_topk`` (``kernels/ops/sampling/topk.py``: ``flashinfer.top_k(..., sorted=True,
 deterministic=True)``, a radix select plus a stable sort). This component serves that call with one multi-CTA exact top-k
 kernel (``ops/draft_topk``, ``csrc/draft_topk.cuh``) for 2-D contiguous CUDA bf16/fp16/fp32 inputs with k <= 32 and at
@@ -45,7 +45,7 @@ from sgl_nvidia_mega.muse_spark.components import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/models/dflash.py": ("candidate_topk", "radix_topk"),
+    "srt/speculative/dflash_candidate_topk.py": ("candidate_topk", "radix_topk"),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
 # The candidate selector's top-k call this component serves
@@ -62,8 +62,8 @@ SGLANG_MIRRORS = {
 logger = logging.getLogger(__name__)
 
 NAME = "draft_topk"  # env MUSE_VR_DRAFT_TOPK
-TARGET = "sglang.srt.models.dflash.radix_topk"
-T_SELECTOR = "sglang.srt.models.dflash.candidate_topk"
+TARGET = "sglang.srt.speculative.dflash_candidate_topk.radix_topk"
+T_SELECTOR = "sglang.srt.speculative.dflash_candidate_topk.candidate_topk"
 
 _state = {"selector_depth": 0}  # > 0 while candidate_topk runs
 

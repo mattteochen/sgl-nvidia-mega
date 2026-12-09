@@ -114,7 +114,8 @@ def serves_this_step() -> bool:
 
 
 REQUIREMENTS = Requirements(
-    isas=frozenset({"sm_103"}),
+    # GB300 and Rubin (kernels.py picks sm103/ or sm107/ from the device)
+    isas=frozenset({"sm_103", "sm_107"}),
     tp_sizes=frozenset({TP}),
     # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes 144)
     resident_blocks=148 if "mega" in SLOTS else 0,
@@ -194,18 +195,19 @@ def _has_module(name: str) -> bool:
 
 def toolchain_reasons(slots: frozenset = SLOTS) -> list[str]:
     """The requested slots' toolchains, by import spec only: slot mega's kernels build
-    with the CUDA Python bindings and nvcc 13.4 or newer; slot markov's chain with the
-    bindings and any nvcc, its noise kernel with Triton; slot moe_nofill launches
-    FlashInfer's CuTe-DSL quantize (FlashInfer, CuTe DSL)."""
+    with the CUDA Python bindings and nvcc 13.4 or newer (13.5 on SM107); slot markov's
+    chain with the bindings and any nvcc, its noise kernel with Triton; slot moe_nofill
+    launches FlashInfer's CuTe-DSL quantize (FlashInfer, CuTe DSL)."""
     reasons = []
     if slots & {"mega", "markov"}:
         if not _has_module("cuda.bindings"):
             reasons.append("needs the CUDA Python bindings")
         else:
-            from sgl_nvidia_mega.minimax_m31.sm103 import nvcc
+            from sgl_nvidia_mega.minimax_m31 import kernels
+            from sgl_nvidia_mega.minimax_m31.kernels import nvcc
 
-            # the QMUL4 floor is slot mega's
-            reason = nvcc.why_not(nvcc.QMUL4_VERSION if "mega" in slots else None)
+            # the toolkit floor is slot mega's: QMUL4 (13.4) on SM103, sm_107a (13.5) on SM107
+            reason = nvcc.why_not(kernels.toolkit_floor() if "mega" in slots else None)
             reasons += [reason] if reason else []
     if "markov" in slots and not _has_module("triton"):
         reasons.append("slot markov needs Triton")

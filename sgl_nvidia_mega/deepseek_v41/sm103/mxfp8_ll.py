@@ -112,6 +112,12 @@ BUCKET_TACTICS: dict[tuple[int, int, int, int], Tactic] = {
     (103, 1152, 5120, 16): (128, 12, 1, 4),
     (103, 1152, 5120, 32): (128, 8, 1, 4),
     (103, 1152, 5120, 64): (128, 9, 1, 2),
+    # the shared expert's down_proj padded from K=288 to K=384 (slot shared_down_ll):
+    # best of 128/256 tactics at 6 rows in a cold 40-layer chain on GB300 (1.96 us/layer)
+    (103, 5120, 384, 1): (128, 3, 1, 1),
+    (103, 5120, 384, 2): (128, 3, 1, 1),
+    (103, 5120, 384, 4): (128, 3, 1, 1),
+    (103, 5120, 384, 8): (128, 3, 1, 1),
 }
 # Attention TP8's wq_b (N 4096, K 1280): the indexer wq_b's shape, whose bucket-8 pin
 # above it keeps (TP4 serves it); the chain asks for these by consumer instead. Best of
@@ -281,20 +287,66 @@ class SwigluMxfp8Buffers(NamedTuple):
     scale: torch.Tensor
 
 
+SF_VEC = 32
+SF_ATOM_ROWS, SF_ATOM_COLS = 128, 4
+
+
+def _unswizzle_128x4(scale: torch.Tensor, n: int, k_sf: int) -> torch.Tensor:
+    """FlashInfer's 128x4-swizzled UE8M0 bytes as [n, k_sf] rows (n % 128 == 0)."""
+    s = scale.reshape(-1).view(torch.uint8)
+    if s.numel() < n * k_sf:
+        raise ValueError(f"{s.numel()} scale bytes, the 128x4 layout needs {n * k_sf}")
+    s = s[: n * k_sf]
+    s = s.view(n // 128, k_sf // 4, 32, 4, 4)  # (row block, col block, r32, r4, c4)
+    return s.permute(0, 3, 2, 1, 4).reshape(n, k_sf)
+
+
+def _swizzle_128x4(linear: torch.Tensor) -> torch.Tensor:
+    n, k_sf = linear.shape
+    s = linear.view(n // 128, 4, 32, k_sf // 4, 4)
+    return s.permute(0, 3, 2, 1, 4).reshape(-1).contiguous()
+
+
+def scale_layout(rows: int, inter: int) -> tuple[int, int]:
+    """(padded rows, padded scale columns) of FlashInfer's 128x4 scales for [rows, I]."""
+    return (
+        -(-rows // SF_ATOM_ROWS) * SF_ATOM_ROWS,
+        -(-(inter // SF_VEC) // SF_ATOM_COLS) * SF_ATOM_COLS,
+    )
+
+
 @lru_cache(maxsize=None)
 def swiglu_mxfp8_buffers(
-    device_index: int, inter: int, max_rows: int
+    device_index: int, inter: int, max_rows: int, q_stride: int = 0
 ) -> SwigluMxfp8Buffers:
     """One pair per device and shape: every layer's shared expert writes it, then its
     down_proj reads it, in order on the alternate stream."""
-    from sgl_nvidia_mega.deepseek_v41.sm103.swiglu_ll import scale_layout
-
-    padded_rows, padded_cols = scale_layout(max_rows, inter)
+    stride = q_stride or inter
+    padded_rows, padded_cols = scale_layout(max_rows, stride)
     device = torch.device("cuda", device_index)
     return SwigluMxfp8Buffers(
-        torch.zeros((max_rows, inter), dtype=torch.float8_e4m3fn, device=device),
+        torch.zeros((max_rows, stride), dtype=torch.float8_e4m3fn, device=device),
         torch.zeros(padded_rows * padded_cols, dtype=torch.uint8, device=device),
     )
+
+
+def pad_weight_k_128(
+    weight: torch.Tensor, weight_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-pad an MXFP8 weight [N, K] along K to the next multiple of 128 and keep
+    its 128x4-swizzled scales consistent (cols past K // 32 zeroed)."""
+    n, k = weight.shape
+    k_pad = -(-k // 128) * 128
+    if k_pad == k:
+        return weight, weight_scale
+    w_pad = torch.zeros((n, k_pad), dtype=weight.dtype, device=weight.device)
+    w_pad[:, :k] = weight
+    k_sf_orig = k // 32
+    k_sf_pad = k_pad // 32
+    s_lin = _unswizzle_128x4(weight_scale, n, k_sf_pad).clone()
+    if k_sf_orig < k_sf_pad:
+        s_lin[:, k_sf_orig:] = 0
+    return w_pad, _swizzle_128x4(s_lin).view(weight_scale.dtype)
 
 
 _SWIGLU_COMPILED: dict = {}
@@ -308,12 +360,13 @@ def _swiglu_compiled(
     buffers: Optional[SwigluMxfp8Buffers],
     early_release: bool = False,
 ):
+    q_stride = buffers.quant.shape[1] if buffers is not None else inter
     addresses = (
         (0, 0)
         if buffers is None
         else (buffers.quant.data_ptr(), buffers.scale.data_ptr())
     )
-    key = (device.index, tactic, limit, inter, addresses, early_release)
+    key = (device.index, tactic, limit, inter, q_stride, addresses, early_release)
     if key not in _SWIGLU_COMPILED:
         import cutlass
         import cutlass.cute as cute
@@ -328,6 +381,7 @@ def _swiglu_compiled(
             limit=limit,
             quant=buffers is not None,
             inter=inter,
+            q_stride=q_stride,
             q_address=addresses[0],
             sf_address=addresses[1],
             early_release=early_release,
@@ -409,7 +463,7 @@ def linear_swiglu(
     assert a_scale.numel() >= scale_bytes(rows, k)
     tactic = swiglu_tactic(a.device, inter, k, rows)
     if buffers is not None:
-        assert buffers.quant.shape[1] == inter and rows <= buffers.quant.shape[0]
+        assert buffers.quant.shape[1] >= inter and rows <= buffers.quant.shape[0]
         c = buffers.quant
     else:
         if out is None:
@@ -429,5 +483,5 @@ def linear_swiglu(
     )
     if buffers is None:
         return out
-    padded_rows, padded_cols = scale_layout(rows, inter)
+    padded_rows, padded_cols = scale_layout(rows, buffers.quant.shape[1])
     return buffers.quant[:rows], buffers.scale[: padded_rows * padded_cols]

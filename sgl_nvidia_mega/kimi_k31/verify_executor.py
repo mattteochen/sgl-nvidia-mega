@@ -94,6 +94,10 @@ class K31VerifyExecutor:
                 else:
                     overlap.run(self.indexers[layer_id], first, view.write_slots)
             attn.projection.run(first, projected)
+            if (
+                res.prefetch is not None
+            ):  # the next layer's weights, when the plan starts them here
+                res.prefetch.fork("projection", layer_id)
             if attn.kind == "mla":
                 attn.core.run(
                     projected,
@@ -111,7 +115,6 @@ class K31VerifyExecutor:
                 core.run(
                     projected, local, pools=self.kda_pools[layer_id], step=view.kda
                 )
-            join_aux(torch.cuda.current_stream())  # the o-proj rewrites the prefix row
             attn.output.run(local, prefix, blocks, second)
             if attn.kind == "mla" and overlap is not None:
                 # feed.run may overwrite first, including through fused consumers.
@@ -132,4 +135,8 @@ class K31VerifyExecutor:
             res.final.run(hidden, prefix, blocks, output, aux=self._aux(view, 92))
         # The draft reads aux_hidden after the step.
         join_aux(torch.cuda.current_stream())
+        if (
+            res.prefetch is not None
+        ):  # every prefetch fork joins before the step returns
+            res.prefetch.join()
         return output, view.aux_hidden

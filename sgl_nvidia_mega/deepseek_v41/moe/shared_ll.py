@@ -109,8 +109,9 @@ def why_not_quant_fold(mlp: torch.nn.Module) -> str:
 # FlashInfer releases with the dense GEMM down_proj's cute-dsl MXFP8 linear launches
 # for the folded quant, read for where it waits on its producer grid (0.7.4: the same
 # kernel sources and cute-dsl runners as 0.7.3; mm_mxfp8 adds only the opt-in
-# batch_invariant branch and a per-stream workspace)
-EARLY_RELEASE_FLASHINFER = ("0.7.2", "0.7.3", "0.7.4")
+# batch_invariant branch and a per-stream workspace; 0.7.5 and 0.7.5.post1 leave
+# flashinfer/gemm and mm_mxfp8 unchanged from 0.7.4)
+EARLY_RELEASE_FLASHINFER = ("0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.7.5.post1")
 
 
 def why_not_early_release(mlp: torch.nn.Module) -> str:
@@ -132,7 +133,7 @@ def why_not_early_release(mlp: torch.nn.Module) -> str:
 class SharedLL:
     """One layer's shared expert at 1-``max_rows`` rows."""
 
-    def __init__(self, mlp: torch.nn.Module, max_rows: int):
+    def __init__(self, mlp: torch.nn.Module, max_rows: int, widths=None):
         from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
 
         shared = mlp.shared_experts
@@ -145,6 +146,9 @@ class SharedLL:
         self.limit = float(shared.swiglu_limit)
         self.max_rows = max_rows
         self.fold = None
+        self.down_ll_weight = None
+        self.down_ll_scale = None
+        self._down_ll_out = None
         if "shared_fold" in SLOTS:
             quant = "shared_fold_quant" in SLOTS and not why_not_quant_fold(mlp)
             early = quant and "shared_fold_early_release" in SLOTS
@@ -155,6 +159,27 @@ class SharedLL:
                     why,
                 )
                 early = False
+            has_ll_width = widths is None or any(w <= mxfp8_ll.MAX_ROWS for w in widths)
+            use_down_ll = (
+                quant
+                and has_ll_width
+                and "shared_down_ll" in SLOTS
+                and self.down_proj.weight.shape[0] % 128 == 0
+                and getattr(self.down_proj, "weight_scale_inv_swizzled", None)
+                is not None
+                and getattr(self.down_proj, "bias", None) is None
+                and mxfp8_ll.supported()
+            )
+            k_pad = -(-(self.weight.shape[0] // 2) // 128) * 128 if use_down_ll else 0
+            if use_down_ll:
+                self.down_ll_weight, self.down_ll_scale = mxfp8_ll.pad_weight_k_128(
+                    self.down_proj.weight, self.down_proj.weight_scale_inv_swizzled
+                )
+                self._down_ll_out = torch.empty(
+                    (min(max_rows, mxfp8_ll.MAX_ROWS), self.down_proj.weight.shape[0]),
+                    dtype=torch.bfloat16,
+                    device=self.weight.device,
+                )
             self.fold = SwigluFold(
                 self.weight,
                 self.weight_scale,
@@ -162,6 +187,7 @@ class SharedLL:
                 max_rows,
                 quant=quant,
                 early_release=early,
+                q_stride_ll=k_pad,
             )
 
     def precompile(self, widths) -> None:
@@ -170,6 +196,10 @@ class SharedLL:
         rows = [w for w in widths if w <= self.max_rows]
         if self.fold is not None:
             self.fold.precompile(rows)
+            if self.down_ll_weight is not None:
+                ll_rows = [r for r in rows if r <= mxfp8_ll.MAX_ROWS]
+                if ll_rows:
+                    mxfp8_ll.precompile(self.down_ll_weight, ll_rows)
         else:
             mxfp8_ll.precompile(self.weight, rows)
         x = torch.zeros(
@@ -189,6 +219,15 @@ class SharedLL:
         assert 0 < rows <= self.max_rows
         x_q, x_s = mxfp8_row_tiles(x)
         if self.fold is not None:
+            if self.down_ll_weight is not None and rows <= mxfp8_ll.MAX_ROWS:
+                q_pad, s_pad = self.fold.forward_ll(x_q, x_s)
+                return mxfp8_ll.linear(
+                    q_pad,
+                    s_pad,
+                    self.down_ll_weight,
+                    self.down_ll_scale,
+                    out=self._down_ll_out[:rows],
+                )
             return self.down_proj(self.fold(x_q, x_s))[0]
         gate_up = mxfp8_ll.linear(x_q, x_s, self.weight, self.weight_scale)
         h = gate_up.new_empty((rows, gate_up.shape[1] // 2))
@@ -209,6 +248,7 @@ class SwigluFold:
         *,
         quant: bool,
         early_release: bool = False,
+        q_stride_ll: int = 0,
     ):
         from sgl_nvidia_mega.deepseek_v41.sm103 import swiglu_ll
 
@@ -223,8 +263,40 @@ class SwigluFold:
             if quant
             else None
         )
+        self.buffers_ll = (
+            mxfp8_ll.swiglu_mxfp8_buffers(
+                weight.device.index,
+                self.inter,
+                min(max_rows, mxfp8_ll.MAX_ROWS),
+                q_stride=q_stride_ll,
+            )
+            if quant and q_stride_ll
+            else None
+        )
 
     def precompile(self, rows) -> None:
+        if self.buffers_ll is not None:
+            ll_rows = [r for r in rows if r <= mxfp8_ll.MAX_ROWS]
+            hi_rows = [r for r in rows if r > mxfp8_ll.MAX_ROWS]
+            if ll_rows:
+                mxfp8_ll.precompile_swiglu(
+                    self.weight,
+                    ll_rows,
+                    self.limit,
+                    self.inter,
+                    self.buffers_ll,
+                    self.early_release,
+                )
+            if hi_rows:
+                mxfp8_ll.precompile_swiglu(
+                    self.weight,
+                    hi_rows,
+                    self.limit,
+                    self.inter,
+                    self.buffers,
+                    self.early_release,
+                )
+            return
         mxfp8_ll.precompile_swiglu(
             self.weight,
             list(rows),
@@ -232,6 +304,21 @@ class SwigluFold:
             self.inter,
             self.buffers,
             self.early_release,
+        )
+
+    def forward_ll(
+        self, x_q: torch.Tensor, x_s: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Padded MXFP8 rows [M, K_pad] and 128x4 scales for ``mxfp8_ll.linear``."""
+        return mxfp8_ll.linear_swiglu(
+            x_q,
+            x_s,
+            self.weight,
+            self.weight_scale,
+            self.limit,
+            self.inter,
+            buffers=self.buffers_ll,
+            early_release=self.early_release,
         )
 
     def __call__(self, x_q: torch.Tensor, x_s: torch.Tensor):

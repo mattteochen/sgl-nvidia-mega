@@ -1229,6 +1229,7 @@ class AllReduceMHC:
         publish_trigger_max_rows: int = 0,
         mbarrier_exchange: bool = False,
         final_collapse: bool = False,
+        tp8_cluster_tuning: bool = False,
     ) -> None:
         self.hidden_size = hidden = hidden_size
         self.hc_mult = hc = hc_mult
@@ -1238,6 +1239,7 @@ class AllReduceMHC:
         self.residual_only = residual_only
         self.tp = tp = dist.get_world_size(group)
         self.rank = rank = dist.get_rank(group)
+        self.tp8_cluster_tuned = bool(tp8_cluster_tuning and hidden == 5120 and tp == 8)
         # The contribution a producer already stored into the mailbox (see
         # ``mark_published``); the next ``__call__`` then only collects.
         self._published: torch.Tensor | None = None
@@ -1339,15 +1341,30 @@ class AllReduceMHC:
                     quant_fakes = (
                         make_fake_compact_tensor(Uint8, (16,), assumed_align=16),
                     ) * 2
+                if (
+                    tp8_cluster_tuning
+                    and hidden == 5120
+                    and tp == 8
+                    and not residual_only
+                    and not collapse_only
+                ):
+                    if not quantize:
+                        hop_cluster, hop_threads = 16, 64
+                    elif not row_tiles:
+                        hop_cluster, hop_threads = 8, 128
+                    else:
+                        hop_cluster, hop_threads = 5, 128
+                else:
+                    hop_cluster, hop_threads = 5, 128
                 return cute.compile(
                     _LamportMHCDeviceKernel(
                         hidden=hidden,
                         hc=hc,
                         tp=tp,
                         capacity_m=capacity,
-                        cluster_size=5,
+                        cluster_size=hop_cluster,
                         rank_lanes=1,
-                        threads=128,
+                        threads=hop_threads,
                         enable_pdl=True,
                         quantize=quantize,
                         residual_only=residual_only,

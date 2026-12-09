@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 from functools import cache
 from pathlib import Path
 from typing import Optional
@@ -31,6 +32,8 @@ from sgl_nvidia_mega.common.jit import launch as _launch
 from sgl_nvidia_mega.common.jit import load as _load
 from sgl_nvidia_mega.common.jit import null_or_pointer as _null_or_pointer
 from sgl_nvidia_mega.common.jit import pointer as _pointer
+
+logger = logging.getLogger(__name__)
 
 SOURCE_DIR = Path(__file__).resolve().parent / "src"
 
@@ -160,6 +163,17 @@ def load_kernels(device_index: int) -> dict[str, _Kernel]:
         return kernels
 
 
+GEMM2_K128_MIN_CTAS = 18
+GEMM2_K128_MAX_CTAS = 64
+GEMM2_K128_EAGER_SLOTS = 16
+GEMM2_K128_CAPTURE_SLOTS = 64
+
+
+def gemm2_k128_applies(ctas: int) -> bool:
+    """Whether ``ctas`` token tiles fall inside the K=128 3-CTA/SM dispatch range."""
+    return GEMM2_K128_MIN_CTAS <= ctas <= GEMM2_K128_MAX_CTAS
+
+
 def register_pool(source: str, registers: int) -> str:
     """``source`` with its kernel capped at ``registers`` per thread (PTX .maxnreg)
     instead of __launch_bounds__(512, 1)'s 128; the two qualifiers exclude each other."""
@@ -167,6 +181,368 @@ def register_pool(source: str, registers: int) -> str:
     if source.count(bound) != 1:
         raise ValueError("expected one __launch_bounds__(512, 1) kernel")
     return source.replace(bound, f"__global__ __maxnreg__({registers}) void")
+
+
+def _make_gemm2_k128_source(base_src: str, stages: int = 4) -> tuple[str, int]:
+    """Open-source K_TILE=128 3-CTA/SM dynamic-work-stealing transform of gemm2_pipe.cu.
+
+    Removes the 8 idle warps (512 -> 256 threads), drops unused setmaxnreg (~38 regs, 0 spill),
+    shrinks K tile 256 -> 128 (73.2 KB SMEM @ 4 stages, 64 TMEM cols -> 3 CTAs/SM = 456 CTAs),
+    and replaces CLC with a self-resetting per-layer atomicAdd queue (100% bitwise identical).
+    """
+    import re
+
+    off_b = 1024 + stages * 16384
+    off_sfa = off_b + stages * 1024
+    off_sfb = off_sfa + stages * 512
+    off_wr = off_sfb + stages * 512
+    off_dr = off_wr + 48
+    smem_total = ((off_dr + 128 + 255) // 256) * 256
+
+    def _replace_once(text: str, old: str, new: str, label: str) -> str:
+        count = text.count(old)
+        if count != 1:
+            raise RuntimeError(
+                f"gemm2_pipe.cu rewrite '{label}' expected 1 match, got {count}"
+            )
+        return text.replace(old, new, 1)
+
+    src = base_src
+    old_sig = (
+        "__global__ __launch_bounds__(512, 1) void\n"
+        "dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, "
+        "const __grid_constant__ CUtensorMap SFA, const __grid_constant__ CUtensorMap H, "
+        "uint8_t* __restrict__ HS, int* route, unsigned int* __restrict__ Y, int cta_words)"
+    )
+    new_sig = (
+        "__global__ __launch_bounds__(256, 3) void\n"
+        "dsv41_routed_expert_gemm2_k128(const __grid_constant__ CUtensorMap A, "
+        "const __grid_constant__ CUtensorMap SFA, const __grid_constant__ CUtensorMap H, "
+        "uint8_t* __restrict__ HS, int* route, unsigned int* __restrict__ Y, int cta_words, "
+        "unsigned int* __restrict__ work_cnt)"
+    )
+    src = _replace_once(src, old_sig, new_sig, "signature")
+    src = _replace_once(
+        src,
+        'asm volatile("setmaxnreg.dec.sync.aligned.u32 48;");',
+        "",
+        "setmaxnreg dec",
+    )
+    src = _replace_once(
+        src,
+        'asm volatile("setmaxnreg.inc.sync.aligned.u32 192;");',
+        "",
+        "setmaxnreg inc",
+    )
+
+    for old_o, new_o in (
+        ("smem_raw + 164864", f"smem_raw + {off_b}"),
+        ("smem + 164864", f"smem + {off_b}"),
+        ("smem_raw + 175104", f"smem_raw + {off_sfa}"),
+        ("smem + 175104", f"smem + {off_sfa}"),
+        ("smem_raw + 180224", f"smem_raw + {off_sfb}"),
+        ("smem + 180224", f"smem + {off_sfb}"),
+        ("smem_raw + 182784", f"smem_raw + {off_wr}"),
+        ("smem + 182784", f"smem + {off_wr}"),
+        ("smem_raw + 182832", f"smem_raw + {off_dr}"),
+        ("smem + 182832", f"smem + {off_dr}"),
+        (
+            "const int tmem_sfb = taddr + 56;",
+            f"const int tmem_sfb = taddr + {16 + stages * 4};",
+        ),
+        ('"r"(128) : "memory");', '"r"(64) : "memory");'),
+        (
+            '"r"(tmem_addr_storage[0]), "r"(128));',
+            '"r"(tmem_addr_storage[0]), "r"(64));',
+        ),
+    ):
+        if old_o not in src:
+            raise RuntimeError(f"gemm2_pipe.cu missing {old_o}")
+        src = src.replace(old_o, new_o)
+
+    src = _replace_once(
+        src,
+        "unsigned int prelude_token = blockIdx.y;",
+        "unsigned int prelude_token = blockIdx.x / 40; unsigned int prelude_m = blockIdx.x % 40;",
+        "prelude_token",
+    )
+    for suf in ("", "_1", "_2", "_3", "_4"):
+        src = _replace_once(
+            src,
+            f"unsigned int m_tile{suf} = blockIdx.x;\n            unsigned int n_tile{suf} = blockIdx.y;",
+            f"unsigned int m_tile{suf} = prelude_m;\n            unsigned int n_tile{suf} = prelude_token;",
+            f"tile coords{suf}",
+        )
+    src = _replace_once(
+        src,
+        "int prelude_expert = route[4 + prelude_token];\n"
+        "    int prelude_limit = route[(unsigned int)(4 + cta_words) + prelude_token];",
+        "int prelude_expert = (prelude_token < (unsigned int)prelude_ctas) ? route[4 + prelude_token] : 0;\n"
+        "    int prelude_limit = (prelude_token < (unsigned int)prelude_ctas) ? route[(unsigned int)(4 + cta_words) + prelude_token] : 0;",
+        "prelude bounds",
+    )
+
+    for st_i in range(stages, 5):
+        off_str = f"smem_sfb_addr + {st_i * 512} + "
+        lines = src.splitlines()
+        out_l, skip = [], False
+        for i, l in enumerate(lines):
+            if i + 1 < len(lines) and off_str in lines[i + 1]:
+                skip = True
+                continue
+            if skip:
+                skip = False
+                continue
+            out_l.append(l)
+        src = "\n".join(out_l) + "\n"
+
+    lb_start = src.index(
+        "                int valid_rows_1 = (unsigned int)got_1 - n_tile_1 * 8;"
+    )
+    lb_end = src.index(
+        "                mbarrier_wait(work_full_addr + (work_stage_1) * 8, _phase_work_full_1);",
+        lb_start,
+    )
+    new_lb = f"""                int valid_rows_1 = (unsigned int)got_1 - n_tile_1 * 8;
+                #pragma unroll 1
+                for (int ki = 0; ki < 5; ++ki) {{
+                    mbarrier_wait(k_done_addr + (stage) * 8, _phase_k_done);
+                    if (lane_0 < 8) {{
+                        asm volatile(
+                            "{{\\n\\t"
+                            ".reg .pred p;\\n\\t"
+                            "setp.ne.b32 p, %0, 0;\\n\\t"
+                            "@p cp.async.ca.shared::cta.global [%1], [%2], 4;\\n\\t"
+                            "}}"
+                            :: "r"((sf_row < valid_rows_1) ? 1 : 0),
+                               "r"(smem_sfb_addr + stage * 512 + (unsigned int)(sf_row * 16)),
+                               "l"(HS + (n_tile_1 * 160 + (unsigned int)(ki * 32) + (unsigned int)(lane_0 * 4))));
+                    }}
+                    asm volatile("{{\\n\\tcp.async.mbarrier.arrive.shared::cta.b64 [%0];\\n\\t}}"
+                                 :: "r"(ab_full_addr + (stage) * 8) : "memory");
+                    __syncwarp();
+                    if (elect_sync()) {{
+                        tma_2d_gmem2smem(smem_b_addr + stage * 1024, (&H), ki * 128, n_tile_1 * 8, ab_full_addr + (stage) * 8);
+                        mbarrier_arrive_expect_tx(ab_full_addr + (stage) * 8, 1024);
+                    }}
+                    stage += 1;
+                    if (stage == {stages}) {{ stage = 0; _phase_k_done ^= 1; }}
+                }}
+"""
+    src = src[:lb_start] + new_lb + src[lb_end:]
+
+    la_start = src.index(
+        "                if (throttle_stage == 3) { throttle_stage = 0; _phase_throttle_empty ^= 1; }"
+    )
+    la_start = src.index("\n", la_start) + 1
+    la_end = src.index(
+        "                mbarrier_wait(work_full_addr + (work_stage_2) * 8, _phase_work_full_2);",
+        la_start,
+    )
+    new_la = f"""                int row_tile = (unsigned int)(expert * 40) + m_tile_2;
+                #pragma unroll 1
+                for (int ki = 0; ki < 5; ++ki) {{
+                    mbarrier_wait(k_done_addr + (stage_1) * 8, _phase_k_done_1);
+                    if (elect_sync()) {{
+                        asm volatile(
+                            "cp.async.bulk.tensor.4d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
+                            " [%0], [%1, {{%2, %3, %4, %5}}], [%6], %7;"
+                            :: "r"(smem_a_addr + stage_1 * 16384), "l"((&A)), "r"(0), "r"(m_tile_2 * 128), "r"(ki), "r"(expert),
+                               "r"(ab_full_addr + (stage_1) * 8), "l"(0x12F0000000000000ULL) : "memory");
+                        asm volatile(
+                            "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
+                            " [%0], [%1, {{%2, %3}}], [%4], %5;"
+                            :: "r"(smem_sfa_addr + stage_1 * 512), "l"((&SFA)), "r"(0), "r"((row_tile * 5 + ki) * 2),
+                               "r"(ab_full_addr + (stage_1) * 8), "l"(0x12F0000000000000ULL) : "memory");
+                        mbarrier_arrive_expect_tx(ab_full_addr + (stage_1) * 8, 8704);
+                    }}
+                    stage_1 += 1;
+                    if (stage_1 == {stages}) {{ stage_1 = 0; _phase_k_done_1 ^= 1; }}
+                }}
+"""
+    src = src[:la_start] + new_la + src[la_end:]
+
+    mma_start = src.index(
+        "                mbarrier_wait(mma_free_addr + (acc_stage_1) * 8, _phase_mma_free);"
+    )
+    mma_start = src.index("\n", mma_start) + 1
+    mma_end = src.index("                acc_stage_1 += 1;", mma_start)
+    new_mma = f"""                #pragma unroll 1
+                for (int ki = 0; ki < 5; ++ki) {{
+                    mbarrier_wait(ab_full_addr + (stage_2) * 8, _phase_ab_full);
+                    asm volatile("tcgen05.fence::after_thread_sync;");
+                    if (elect_sync()) {{
+                        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                        uint64_t _d_sfa = ((((uint64_t)(smem_sfa_addr + stage_2 * 512)) & 0x3FFFFULL) >> 4ULL) | ((((uint64_t)128) >> 4ULL) << 32ULL) | (1ULL << 46ULL);
+                        asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;"
+                                     :: "r"((uint32_t)((unsigned int)tmem_sfa + stage_2 * 4)), "l"(_d_sfa) : "memory");
+                        uint64_t _d_sfb = ((((uint64_t)(smem_sfb_addr + stage_2 * 512)) & 0x3FFFFULL) >> 4ULL) | ((((uint64_t)128) >> 4ULL) << 32ULL) | (1ULL << 46ULL);
+                        asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;"
+                                     :: "r"((uint32_t)((unsigned int)tmem_sfb + stage_2 * 4)), "l"(_d_sfb) : "memory");
+                    }}
+                    int _a_lo = make_warp_uniform((((smem_a_addr) >> 4) & 0x3FFF) + (stage_2) * 1024);
+                    int _b_lo = make_warp_uniform((((smem_b_addr) >> 4) & 0x3FFF) + (stage_2) * 64);
+                    if (elect_sync()) {{
+                        uint64_t a_desc = ((uint64_t)(uint32_t)_a_lo) | ((uint64_t)0x40004040 << 32);
+                        uint64_t b_desc = ((uint64_t)(uint32_t)_b_lo) | ((uint64_t)0x40004040 << 32);
+                        unsigned int sfa_c = (unsigned int)tmem_sfa + stage_2 * 4;
+                        unsigned int sfb_c = (unsigned int)tmem_sfb + stage_2 * 4;
+                        tcgen05_mma_mxf8_bs((tmem_accum + (acc_stage_1 * 8)), a_desc + 0, b_desc + 0, 0x8820280U, sfa_c, sfb_c, (ki == 0) ? 0 : 1);
+                        tcgen05_mma_mxf8_bs((tmem_accum + (acc_stage_1 * 8)), a_desc + 2, b_desc + 2, 0x28820290U, sfa_c, sfb_c, 1);
+                        tcgen05_mma_mxf8_bs((tmem_accum + (acc_stage_1 * 8)), a_desc + 4, b_desc + 4, 0x488202a0U, sfa_c, sfb_c, 1);
+                        tcgen05_mma_mxf8_bs((tmem_accum + (acc_stage_1 * 8)), a_desc + 6, b_desc + 6, 0x688202b0U, sfa_c, sfb_c, 1);
+                    }}
+                    if (ki == 4) {{
+                        elect_commit2(k_done_addr + (stage_2) * 8, mma_full_addr + (acc_stage_1) * 8);
+                    }} else {{
+                        elect_commit(k_done_addr + (stage_2) * 8);
+                    }}
+                    stage_2 += 1;
+                    if (stage_2 == {stages}) {{ stage_2 = 0; _phase_ab_full ^= 1; }}
+                }}
+"""
+    src = src[:mma_start] + new_mma + src[mma_end:]
+
+    def repl_clc_read(m):
+        block = m.group(0)
+        ws = re.search(
+            r"work_response_addr \+ (work_stage(?:_\d+)?) \* 16", block
+        ).group(1)
+        v_var = re.search(r"unsigned int (valid(?:_\d+)?) =", block).group(1)
+        x_var = re.search(r"unsigned int (next_x(?:_\d+)?) =", block).group(1)
+        y_var = re.search(r"unsigned int (next_y(?:_\d+)?) =", block).group(1)
+        return (
+            f"unsigned int {v_var} = work_response[{ws} * 4 + 0];\n"
+            f"                unsigned int {x_var} = work_response[{ws} * 4 + 1];\n"
+            f"                unsigned int {y_var} = work_response[{ws} * 4 + 2];"
+        )
+
+    pat_clc_read = re.compile(
+        r"uint32_t _clc_valid_\d+ = 0;[\s\S]*?unsigned int next_y(?:_\d+)? = _clc_ctaid_\d+;"
+    )
+    if len(list(pat_clc_read.finditer(src))) != 5:
+        raise RuntimeError("gemm2_pipe.cu CLC read blocks did not match")
+    src = pat_clc_read.sub(repl_clc_read, src)
+
+    w15_start = src.index("    // ---- Role: work_id ----")
+    w0_end = src.index("    // Cleanup", w15_start)
+    dyn_w7 = """    // ---- Role: work_id (dynamic atomicAdd, zero CLC) ----
+    if (warp == 7) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+        unsigned int work_stage_4 = 0;
+        unsigned int throttle_stage_1 = 0;
+        unsigned int _phase_throttle_full = 0;
+        unsigned int _phase_work_empty = 1;
+        unsigned int total_tiles = (unsigned int)prelude_ctas * 40u;
+        unsigned int my_tile = blockIdx.x;
+        #pragma unroll 1
+        for (unsigned int _unit_4 = 0; _unit_4 < 11520; _unit_4++) {
+            if (my_tile >= total_tiles) {
+                break;
+            }
+            mbarrier_wait(throttle_full_addr + (throttle_stage_1) * 8, _phase_throttle_full);
+            mbarrier_arrive(throttle_empty_addr + (throttle_stage_1) * 8);
+            throttle_stage_1 += 1;
+            if (throttle_stage_1 == 3) { throttle_stage_1 = 0; _phase_throttle_full ^= 1; }
+            unsigned int next_t = total_tiles;
+            const unsigned int lane = threadIdx.x & 31u;
+            if (lane == 0u) {
+                mbarrier_wait(work_empty_addr + (work_stage_4) * 8, _phase_work_empty);
+                unsigned int dyn_t = gridDim.x + atomicAdd(work_cnt, 1u);
+                unsigned int valid = (dyn_t < total_tiles) ? 1u : 0u;
+                work_response[work_stage_4 * 4 + 0] = valid;
+                work_response[work_stage_4 * 4 + 1] = valid ? (dyn_t % 40u) : 0u;
+                work_response[work_stage_4 * 4 + 2] = valid ? (dyn_t / 40u) : 0u;
+                __threadfence_block();
+                mbarrier_arrive(work_full_addr + (work_stage_4) * 8);
+                next_t = dyn_t;
+            }
+            next_t = __shfl_sync(0xffffffffu, next_t, 0);
+            mbarrier_arrive(work_empty_addr + (work_stage_4) * 8);
+            work_stage_4 += 1;
+            if (work_stage_4 == 3) { work_stage_4 = 0; _phase_work_empty ^= 1; }
+            my_tile = next_t;
+            if (my_tile >= total_tiles) {
+                break;
+            }
+        }
+        if ((threadIdx.x & 31u) == 0u) {
+            unsigned int done = atomicAdd(work_cnt + 1, 1u) + 1u;
+            if (done == gridDim.x) {
+                work_cnt[0] = 0u;
+                work_cnt[1] = 0u;
+                __threadfence();
+            }
+        }
+        asm volatile("bar.sync 1, 64;" ::: "memory");
+    }
+"""
+    src = src[:w15_start] + dyn_w7 + src[w0_end:]
+    src = _replace_once(
+        src,
+        'asm volatile("griddepcontrol.launch_dependents;" ::: "memory");',
+        'asm volatile("bar.sync 1, 64;" ::: "memory");\n'
+        '            asm volatile("griddepcontrol.launch_dependents;" ::: "memory");',
+        "pdl launch_dependents fence",
+    )
+    src = _replace_once(
+        src,
+        'if (warp == 11) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&A))) : "memory"); }\n'
+        '    if (warp == 12) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&SFA))) : "memory"); }\n'
+        '    if (warp == 8) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&H))) : "memory"); }',
+        'if (warp == 5) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&A))) : "memory"); asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&SFA))) : "memory"); }\n'
+        '    if (warp == 4) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&H))) : "memory"); }',
+        "tensormap prefetch",
+    )
+    src = _replace_once(
+        src,
+        "if (warp >= 4 && warp <= 15) {",
+        "if (warp >= 4 && warp <= 7) {",
+        "producer warp range",
+    )
+    src = _replace_once(src, "    if (warp == 8) {", "    if (warp == 4) {", "role B")
+    src = _replace_once(src, "    if (warp == 11) {", "    if (warp == 5) {", "role A")
+    src = _replace_once(
+        src, "    if (warp == 14) {", "    if (warp == 6) {", "role MMA"
+    )
+    return src, smem_total
+
+
+@cache
+def load_gemm2_k128(device_index: int) -> tuple[_Kernel, int]:
+    """Slot gemm2_k128_3cta: 256-thread 3-CTA/SM K=128 dynamic GEMM2 (bitwise)."""
+    device = torch.device("cuda", device_index)
+    cu = _driver()
+    with torch.cuda.device(device):
+        torch.zeros(1, device=device)
+        major, minor = torch.cuda.get_device_capability(device)
+        sms = int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+        source, smem = _make_gemm2_k128_source(
+            (SOURCE_DIR / "gemm2_pipe.cu").read_text(), stages=4
+        )
+        k = _load(
+            compile_source(source, "gemm2_k128_s4_b3_dyn", f"sm_{major}{minor}a"),
+            "dsv41_routed_expert_gemm2_k128",
+            (256, 1, 1),
+            smem,
+        )
+        _check(
+            cu.cuFuncSetAttribute(
+                k.function,
+                cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                100,
+            ),
+            "gemm2_k128 carveout",
+        )
+        _check(
+            cu.cuFuncSetAttribute(
+                k.function,
+                cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                227 * 1024,
+            ),
+            "gemm2_k128 maxsmem",
+        )
+        return k, sms * 3
 
 
 @cache
@@ -548,6 +924,7 @@ class RoutedExpertGemm:
         expert_offset: int = 0,
         gemm2_pipe: bool = False,
         gemm2_registers: int = 0,
+        gemm2_k128: bool = False,
         gate_route: bool = False,
         gate_route_quant: bool = False,
         deal_group: int = -1,
@@ -655,6 +1032,66 @@ class RoutedExpertGemm:
             if gemm2_pipe
             else None
         )
+        self.gemm2_k128 = load_gemm2_k128(w13.device.index) if gemm2_k128 else None
+        self._gemm2_k128_map = (
+            _weight_map(w2, HIDDEN, PADDED, 1) if self.gemm2_k128 is not None else None
+        )
+        # Preallocated dynamic work-queue counters (zero allocation on the hot
+        # path): eager streams each claim one exclusive slot from the eager
+        # pool; CUDA graph captures each claim one exclusive slot from the
+        # capture pool. Once a pool is exhausted, _gemm2_k128_counter returns
+        # None so _launch_gemm2 falls back cleanly to bitwise-identical
+        # gemm2_pipe without allocating or inserting a memset node.
+        self._gemm2_k128_eager_pool = (
+            torch.zeros(
+                (GEMM2_K128_EAGER_SLOTS, 2), dtype=torch.uint32, device=w2.device
+            )
+            if self.gemm2_k128 is not None
+            else None
+        )
+        self._gemm2_k128_eager_streams: dict[int, int] = {}
+        self._gemm2_k128_capture_pool = (
+            torch.zeros(
+                (GEMM2_K128_CAPTURE_SLOTS, 2), dtype=torch.uint32, device=w2.device
+            )
+            if self.gemm2_k128 is not None
+            else None
+        )
+        self._gemm2_k128_capture_idx = 0
+        self._gemm2_k128_exhausted_logged: set[str] = set()
+
+    def _gemm2_k128_counter(self, stream: int) -> Optional[torch.Tensor]:
+        if self._gemm2_k128_capture_pool is None or self._gemm2_k128_eager_pool is None:
+            return None
+        device = self._gemm2_k128_capture_pool.device
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                idx = self._gemm2_k128_capture_idx
+                if idx < self._gemm2_k128_capture_pool.size(0):
+                    self._gemm2_k128_capture_idx = idx + 1
+                    return self._gemm2_k128_capture_pool[idx]
+                if "capture" not in self._gemm2_k128_exhausted_logged:
+                    self._gemm2_k128_exhausted_logged.add("capture")
+                    logger.warning(
+                        "gemm2_k128 capture counter pool (%d slots) exhausted; "
+                        "falling back to gemm2_pipe",
+                        self._gemm2_k128_capture_pool.size(0),
+                    )
+                return None
+        slot = self._gemm2_k128_eager_streams.get(stream)
+        if slot is None:
+            slot = len(self._gemm2_k128_eager_streams)
+            if slot >= self._gemm2_k128_eager_pool.size(0):
+                if "eager" not in self._gemm2_k128_exhausted_logged:
+                    self._gemm2_k128_exhausted_logged.add("eager")
+                    logger.warning(
+                        "gemm2_k128 eager counter pool (%d streams) exhausted; "
+                        "falling back to gemm2_pipe",
+                        self._gemm2_k128_eager_pool.size(0),
+                    )
+                return None
+            self._gemm2_k128_eager_streams[stream] = slot
+        return self._gemm2_k128_eager_pool[slot]
 
     def _gemm_launches(self, ctas: int):
         """(GEMM1 kernel, grid), (GEMM2 kernel, grid) for ``ctas`` token tiles; fixed
@@ -669,6 +1106,30 @@ class RoutedExpertGemm:
     ):
         """GEMM2; the pipeline build reads the intermediate through a tensor map, encoded
         here (under capture: once, on the graph pool's fixed address)."""
+        if (
+            self.gemm2_k128 is not None
+            and gemm2 is self.gemm2_pipe
+            and gemm2_k128_applies(grid2[1])
+        ):
+            wc = self._gemm2_k128_counter(stream)
+            if wc is not None:
+                k128, g128 = self.gemm2_k128
+                _launch(
+                    k128,
+                    (g128, 1, 1),
+                    [
+                        self._gemm2_k128_map,
+                        self.gemm2_maps[1],
+                        _activation_map(h_values),
+                        _pointer(h_scales),
+                        _pointer(record),
+                        _pointer(gemm2_rows),
+                        words,
+                        _pointer(wc),
+                    ],
+                    stream,
+                )
+                return
         h = _activation_map(h_values) if self.gemm2_pipe else _pointer(h_values)
         _launch(
             gemm2,

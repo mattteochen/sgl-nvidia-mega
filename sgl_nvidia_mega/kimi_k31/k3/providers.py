@@ -13,6 +13,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import logging
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ from sglang.srt.runtime_context import get_parallel
 
 from sgl_nvidia_mega.kimi_k31.k3._host import HybridPoolView
 
+from . import weight_prefetch as prefetch_module
 from .projection_storage import (
     coalesce_kda_projection_storage,
     coalesce_mla_projection_storage,
@@ -437,6 +439,8 @@ class ResourceSet:
     binding_fingerprint: str | None = None
     memory_before_bind: dict[str, int] | None = None
     memory_after_bind: dict[str, int] | None = None
+    # the next layer's attention weights into L2 (weight_prefetch.py); None: no prefetch built.
+    prefetch: Any = None
 
     @property
     def persistent_resource_bytes(self) -> int:
@@ -773,6 +777,10 @@ def build_resources(
     moe_front_weights: dict[int, torch.Tensor] = {}
     compilation: list[dict[str, Any]] = []
 
+    # the prefetch plan; the in-kernel variant compiles the experts with its table.
+    plan = prefetch_module.product_plan()
+    inkernel_plan = plan if plan is not None and plan.in_kernel else None
+    ahead_tables: dict[int, torch.Tensor] = {}
     for layer in layers:
         layer_id = int(layer.layer_idx)
         module = layer.self_attn
@@ -836,6 +844,8 @@ def build_resources(
                     )
                     for batch in batches
                 },
+                # The KDA core launches later and runs shorter (SplitKGemm late_release).
+                late_release=True,
             ).prepare()
             core = kda_module.PreparedKda(
                 proxy,
@@ -899,6 +909,15 @@ def build_resources(
             linear_beta=linear_beta,
             activation_floor=False if max(query_widths) > 1 else None,
         )
+        if (
+            inkernel_plan is not None
+        ):  # filled once the next layer's weights exist (below)
+            experts.ahead = torch.zeros(
+                1 + 2 * experts_module.AHEAD_ROWS,
+                dtype=torch.int64,
+                device=routed.w13_weight.device,
+            )
+            ahead_tables[layer_id] = experts.ahead
         op = SimpleNamespace(
             rank=rank,
             contract=SimpleNamespace(
@@ -1009,6 +1028,52 @@ def build_resources(
         consumer.bind_ring(tail_box.out.buffer)
         fused_before[int(layer.layer_idx)] = consumer
 
+    # the next layer's attention weights brought into L2 by a side stream at the plan's point, or by
+    # the experts kernel itself (in-kernel: its tables filled here).
+    prefetch = None
+    if inkernel_plan is not None:
+        covered = []
+        for current, following in zip(layers, layers[1:]):
+            table = ahead_tables.get(int(current.layer_idx))
+            if table is not None:
+                weights = prefetch_module.attention_weights(
+                    attention[int(following.layer_idx)], following
+                )
+                covered.append(
+                    prefetch_module.fill_ahead(table, weights, inkernel_plan.byte_cap)
+                )
+        compilation.append(
+            {"kind": "weight_prefetch", "layer_id": -1, "name": f"{inkernel_plan}"}
+        )
+        logging.getLogger(__name__).warning(
+            "K3.1 next-layer weight prefetch: %s, %d experts kernels, %.1f-%.1f MiB each",
+            inkernel_plan,
+            len(covered),
+            min(covered, default=0) / 2**20,
+            max(covered, default=0) / 2**20,
+        )
+    elif plan is not None:
+        prefetch = prefetch_module.NextLayerPrefetch(
+            plan,
+            attention,
+            layers,
+            device=torch.device("cuda", torch.cuda.current_device()),
+        )
+        for prepared in feed_forward.values():
+            if hasattr(prepared, "prefetch"):
+                prepared.prefetch = prefetch
+        compilation.append(
+            {"kind": "weight_prefetch", "layer_id": -1, "name": f"{plan}"}
+        )
+        sizes = sorted(prefetch.bytes.values())
+        logging.getLogger(__name__).warning(
+            "K3.1 next-layer weight prefetch: %s, %d forks per step, %.1f-%.1f MiB each",
+            plan,
+            len(sizes),
+            sizes[0] / 2**20 if sizes else 0.0,
+            sizes[-1] / 2**20 if sizes else 0.0,
+        )
+
     torch.cuda.synchronize()
     resources = ResourceSet(
         model=model,
@@ -1028,6 +1093,7 @@ def build_resources(
         memory_before=memory_before,
         memory_after=_cuda_memory(),
         deadline_ns=deadline_ns,
+        prefetch=prefetch,
     )
     resources.refresh_inventory()
     return resources

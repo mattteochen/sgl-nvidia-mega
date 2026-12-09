@@ -232,4 +232,8 @@ class KimiK3MegakernelExecutor:
             resources.final.run(hidden, prefix, blocks, output)
         if last_layer_id != 92:
             raise RuntimeError(f"Kimi K3 megakernel stopped at layer {last_layer_id}")
+        if (
+            resources.prefetch is not None
+        ):  # every prefetch fork joins before the step returns
+            resources.prefetch.join()
         return output

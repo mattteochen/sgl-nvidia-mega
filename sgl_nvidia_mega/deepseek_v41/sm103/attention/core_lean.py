@@ -51,12 +51,18 @@ WINDOW_SPLITS = 2
 # the DSpark draft's window: up to 192 keys in 3 splits (dsv41_core_lean_window3)
 DRAFT_WINDOW = 192
 DRAFT_WINDOW_SPLITS = 3
+# slot attn_core_lean_window_split: 16 keys/CTA + 1 head/CTA mergeStage (-28.1 us/step)
+WINDOW_SPLIT_KEYS = 16
+WINDOW_SPLIT_SPLITS = WINDOW // WINDOW_SPLIT_KEYS  # 8
+DRAFT_WINDOW_SPLIT_SPLITS = DRAFT_WINDOW // WINDOW_SPLIT_KEYS  # 12
 THREADS = 512
 WINDOW_ROW_BYTES = 528  # v41_new: 512 E4M3 + 16 UE8M0
 EXTRA_ROW_BYTES = 288  # v41_fp4_new: 256 B E2M1 + 32 E4M3
 # sizeof(SharedStorage) in the kernel, and the per-key valid flags after it
 STORAGE_BYTES = 90_304
 FLAG_BYTES = 64
+WINDOW_SPLIT_STORAGE_BYTES = 52_416
+WINDOW_SPLIT_FLAG_BYTES = WINDOW_SPLIT_KEYS
 # Shared memory every resident CTA holds back on these targets (muLLM's CTA_RESERVED_BYTES)
 CTA_RESERVED_BYTES = 1024
 
@@ -117,17 +123,36 @@ def _pad_bytes(device_index: int) -> int:
     return (limit + CTA_RESERVED_BYTES) // 2 - CTA_RESERVED_BYTES + 16
 
 
-def _window_splits(width: int) -> int:
+def _window_split_on() -> bool:
+    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+
+    return "attn_core_lean_window_split" in SLOTS
+
+
+def _window_splits(width: int, *, split_window: bool = False) -> int:
+    if split_window:
+        return WINDOW_SPLIT_SPLITS if width <= WINDOW else DRAFT_WINDOW_SPLIT_SPLITS
     return WINDOW_SPLITS if width <= WINDOW else DRAFT_WINDOW_SPLITS
 
 
-def _cubin(device_index: int, pos_int64: bool) -> bytes:
+def _cubin(
+    device_index: int,
+    pos_int64: bool,
+    *,
+    keys: int = KEYS_PER_SPLIT,
+    window_merge_stage: bool = False,
+) -> bytes:
     major, minor = torch.cuda.get_device_capability(device_index)
     return _compile_source(
         SOURCE.read_text(),
-        f"core_lean_p{int(pos_int64)}",
+        f"core_lean_p{int(pos_int64)}_k{keys}_m{int(window_merge_stage)}",
         f"sm_{major}{minor}a",
-        NVRTC_OPTIONS + (f"-DCORE_POS_INT64={int(pos_int64)}",),
+        NVRTC_OPTIONS
+        + (
+            f"-DCORE_POS_INT64={int(pos_int64)}",
+            f"-DCORE_KEYS={keys}",
+            f"-DCORE_WINDOW_MERGE_STAGE={int(window_merge_stage)}",
+        ),
     )
 
 
@@ -138,25 +163,33 @@ def load_kernel(
     early: bool,
     pos_int64: bool,
     splits: int = 0,
+    split_window: bool = False,
 ) -> _Kernel:
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)  # make the primary context current
-        cubin = _cubin(device_index, pos_int64)
+        use_split = (not sparse) and split_window
+        cubin = _cubin(
+            device_index,
+            pos_int64,
+            keys=WINDOW_SPLIT_KEYS if use_split else KEYS_PER_SPLIT,
+            window_merge_stage=use_split,
+        )
+        draft_splits = DRAFT_WINDOW_SPLIT_SPLITS if use_split else DRAFT_WINDOW_SPLITS
         symbol = "dsv41_core_lean_" + (
-            "sparse"
-            if sparse
-            else "window3"
-            if splits == DRAFT_WINDOW_SPLITS
-            else "window"
+            "sparse" if sparse else "window3" if splits == draft_splits else "window"
         )
         if early:
             symbol += "_early"
-        shared = STORAGE_BYTES + FLAG_BYTES
+        shared = (
+            WINDOW_SPLIT_STORAGE_BYTES + WINDOW_SPLIT_FLAG_BYTES
+            if use_split
+            else STORAGE_BYTES + FLAG_BYTES
+        )
         if sparse:
             shared = max(shared, _pad_bytes(device_index))
         kernel = _load(cubin, symbol, (THREADS, 1, 1), shared)
-        if sparse:
+        if sparse or splits > 8:
             cu = _driver()
             _check(
                 cu.cuFuncSetAttribute(
@@ -172,11 +205,24 @@ def load_kernel(
 def precompile(*, device_index: int | None = None) -> None:
     if device_index is None:
         device_index = torch.cuda.current_device()
+    split_window = _window_split_on()
+    w_splits = (
+        (WINDOW_SPLIT_SPLITS, DRAFT_WINDOW_SPLIT_SPLITS)
+        if split_window
+        else (WINDOW_SPLITS, DRAFT_WINDOW_SPLITS)
+    )
     for sparse in (False, True):
         for early in (False, True):
             for pos_int64 in (False, True):
-                for splits in (0,) if sparse else (WINDOW_SPLITS, DRAFT_WINDOW_SPLITS):
-                    load_kernel(device_index, sparse, early, pos_int64, splits)
+                for splits in (0,) if sparse else w_splits:
+                    load_kernel(
+                        device_index,
+                        sparse,
+                        early,
+                        pos_int64,
+                        splits,
+                        split_window=False if sparse else split_window,
+                    )
 
 
 @cache
@@ -243,7 +289,12 @@ def core_lean(
     if sink.dtype != torch.float32 or sink.stride(0) != 1 or sink.numel() < HEADS:
         raise ValueError("core_lean: sink must be fp32 with >= 8 unit-stride values")
     sparse = caches.extra is not None
-    splits = SPARSE_SPLITS if sparse else _window_splits(caches.swa_indices.shape[-1])
+    split_window = (not sparse) and _window_split_on()
+    splits = (
+        SPARSE_SPLITS
+        if sparse
+        else _window_splits(caches.swa_indices.shape[-1], split_window=split_window)
+    )
     if out is None:
         out = torch.empty(rows, HEADS, HEAD_DIM, dtype=torch.bfloat16, device=q.device)
     kernel = load_kernel(
@@ -252,6 +303,7 @@ def core_lean(
         early,
         positions.dtype == torch.int64,
         0 if sparse else splits,
+        split_window=split_window,
     )
     swa = caches.swa
     if sparse:

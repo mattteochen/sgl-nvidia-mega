@@ -3,15 +3,18 @@
 """Seven-CTA cluster AttnRes: one cluster per token, 1024 hidden columns per CTA.
 
 The delta is a tensor (read after the PDL wait) or ``slots`` Lamport mailbox slots
-summed in slot order, rounded to BF16 and re-armed. Output RMS statistics use
-the FP32 mixed vector, including at the final boundary. Prefix and saved blocks must be complete at launch.
+summed in slot order, rounded to BF16 and re-armed. The output RMS statistic of the
+FP32 mixed vector ``alpha * mixture + ep * new`` comes from the quadratic identity over
+cluster sums of |mixture|^2, <mixture, new> and |new|^2, all sent in the post exchange,
+so post needs one cluster exchange (also at the final boundary). Prefix and saved blocks
+must be complete at launch.
 """
 
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint32, Uint64
 
-from ..common.mailbox import poll, rearm, rearm_fence_end
+from ..common.mailbox import poll, rearm
 from ..common.primitives import (
     alloc,
     at,
@@ -79,15 +82,13 @@ class ClusterAttnRes:
         write=-1,
         final=False,
         deadline_ns=0,
-        aux_mixture=False,
     ):
         self.nb, self.slots, self.has_delta = nb, slots, has_delta
         self.write, self.final = write, final
         self.deadline_ns = deadline_ns
-        # With saved blocks the caller runs AuxMixture for the aux rows (PreparedAttnRes.bind_aux, a side stream).
-        self.aux_mixture = aux_mixture
         self.npre = 2 * nb
-        self.npost = 2 if nb else 1
+        # Post exchange: |new|^2, then with saved blocks <new, W>, <mixture, new>, |mixture|^2.
+        self.npost = 4 if nb else 1
         self.kpre = 1 << max(self.npre - 1, 0).bit_length()
         self.kpost = 1 << max(self.npost - 1, 0).bit_length()
 
@@ -132,7 +133,10 @@ class ClusterAttnRes:
         rows, ids = (prefix, blocks, norm, query, out_norm), (rank, token, tid)
         self.pre(state, bufs, rows, eps, ids)
         self.post(state, bufs, delta, rows, output, eps, out_eps, ids, args[9:])
-        rearm_fence_end()
+        # No fence at the end: a re-armed slot's next remote write (the next MoE layer's
+        # tail, on every rank) follows this grid's completion through the chain (each
+        # rank's o-projection hop of the next layer needs this rank's o-projection, which
+        # waits for this grid), and a completed grid's stores are performed.
         cute.arch.griddepcontrol_wait()
 
     def state(self):
@@ -142,10 +146,10 @@ class ClusterAttnRes:
     @cute.jit
     def setup(self, smem):
         warp_buf = alloc(smem, Float32, 64)
-        peer_buf = alloc(smem, Float32, (3, 112))
-        total = alloc(smem, Float32, (3, 16))
-        bars = alloc(smem, Uint64, 3, 8)
-        arm_exchanges(bars, (self.npre, self.npost, int(self.nb > 0)))
+        peer_buf = alloc(smem, Float32, (2, 112))
+        total = alloc(smem, Float32, (2, 16))
+        bars = alloc(smem, Uint64, 2, 8)
+        arm_exchanges(bars, (self.npre, self.npost))
         return warp_buf, peer_buf, total, bars
 
     @cute.jit
@@ -231,7 +235,6 @@ class ClusterAttnRes:
                 self.deadline_ns,
             )
             for slot in cutlass.range_constexpr(self.slots):
-                rearm(base + slot * delta.shape[1] * 7168)
                 part = cute.make_rmem_tensor((1, 8), Float32)
                 unpack(tuple(got[slot, k] for k in range(4)), part, 0)
                 for i in cutlass.range_constexpr(8):
@@ -250,19 +253,19 @@ class ClusterAttnRes:
         values[0] = dot8(v, NEW, v, NEW)
         if cutlass.const_expr(self.nb > 0):
             values[1] = dot8(v, NEW, v, W)
+            values[2] = dot8(mixture, 0, v, NEW)
+            values[3] = dot8(mixture, 0, mixture, 0)
         self.exchange(values, self.npost, self.kpost, bufs, 1, ids)
         row = (words[0], words[1], words[2], words[3])
         store_words(at(prefix, token, col), row)
-        if cutlass.const_expr(not self.aux_mixture):
-            for stream_out in aux:
-                store_words(at(stream_out, token, col), row)
+        # The aux row gets the updated prefix row; with saved blocks AuxMixture (side stream) reads
+        # it there and replaces it with the mixture (PreparedAttnRes.bind_aux).
+        for stream_out in aux:
+            store_words(at(stream_out, token, col), row)
         if cutlass.const_expr(self.write >= 0):
             store_words(block_ptr(blocks, token, self.write, col), row)
         result = cute.make_rmem_tensor((1, 8), Float32)
         if cutlass.const_expr(self.nb == 0):
-            if cutlass.const_expr(self.aux_mixture):
-                for stream_out in aux:
-                    store_words(at(stream_out, token, col), row)
             scale = rstd(total[1, 0], out_eps)
             for i in cutlass.range_constexpr(8):
                 result[0, i] = v[NEW, i] * scale * v[G, i]
@@ -273,17 +276,26 @@ class ClusterAttnRes:
             alpha = cute.math.exp(maximum - top, fastmath=True)
             ep = cute.math.exp(logit - top, fastmath=True)
             denominator = fma(alpha, exp_sum, ep)
-            # Match stock's elementwise FP32 accumulator-square statistic;
-            # the old quadratic identity changed the floating-point graph.
+            # |alpha * mixture + ep * new|^2 from the quadratic identity, so no second
+            # exchange; not bitwise with the elementwise FP32 square. Clamped at 0
+            # (rounding when the mixture and new nearly cancel).
+            mm, mn = total[1, 3], total[1, 2]
+            quad = fma(
+                alpha * alpha, mm, fma(Float32(2) * alpha * ep, mn, ep * ep * ss)
+            )
+            quad = cute.arch.fmax(quad, Float32(0))
+            # 1/denominator folded into the statistic: rsqrt(quad / 7168 + eps * denominator^2).
+            eps_s2 = out_eps * denominator * denominator
+            scale = cute.math.rsqrt(fma(quad, Float32(1 / 7168), eps_s2), fastmath=True)
+            ca, cn = alpha * scale, ep * scale
             for i in cutlass.range_constexpr(8):
-                result[0, i] = fma(alpha, mixture[0, i], ep * v[NEW, i])
-            fin = cute.make_rmem_tensor(1, Float32)
-            fin[0] = dot8(result, 0, result, 0)
-            self.exchange(fin, 1, 1, bufs, 2, ids)
-            inverse = cute.arch.rcp_approx(denominator)
-            scale = inverse * rstd(total[2, 0] * inverse * inverse, out_eps)
-            for i in cutlass.range_constexpr(8):
-                result[0, i] = result[0, i] * scale * v[G, i]
+                result[0, i] = fma(ca, mixture[0, i], cn * v[NEW, i]) * v[G, i]
         for j in cutlass.range_constexpr(4):
             words[j] = bf16x2(result[0, 2 * j], result[0, 2 * j + 1])
         store_words(at(output, token, col), tuple(words[j] for j in range(4)))
+        if cutlass.const_expr(self.slots > 0):
+            # Re-armed after the output store, not between the poll and the exchange:
+            # sentinel stores there slow the CTA's other pollers.
+            base = delta.iterator + token * 7168 + col
+            for slot in cutlass.range_constexpr(self.slots):
+                rearm(base + slot * delta.shape[1] * 7168)

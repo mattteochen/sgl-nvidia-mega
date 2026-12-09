@@ -10,6 +10,7 @@ each GPU receives ~2 x 14 KB per token instead of TP x 14 KB.
 The consumers fold AttnRes's final-norm cluster exchange into the first one (not bitwise;
 ``consumer``'s docstring)."""
 
+import logging
 from functools import cache
 from typing import Any
 
@@ -136,6 +137,9 @@ def compile_oproj(
     return cached_compile(kernel, x, w, box, mc, slot, *rows, make_fake_stream())
 
 
+_FUSED_LOGGED: list = []
+
+
 class PreparedOproj:
     """One decoder layer's o-projection + all-reduce + post-attention AttnRes."""
 
@@ -177,6 +181,14 @@ class PreparedOproj:
             publish = front is not None and b in front[2]
             fused = tp == 16 and (not mla or b >= 5) and b <= 8
             kinds = ("fused",) if fused else ("producer", "consumer")
+            if (
+                fused and not _FUSED_LOGGED
+            ):  # once per process: proof of the fused schedule
+                _FUSED_LOGGED.append(True)
+                logging.getLogger(__name__).info(
+                    "NVIDIA megakernel: o-proj fused TP16 B<=8: x staged in shared memory, "
+                    "drain warp at B4/B8, re-arms fenced only with x_moe"
+                )
             twoshot = b in self.twoshots and not fused
             shape = (k, b, tp, nb, delta, mla)
             self.codes[b] = tuple(

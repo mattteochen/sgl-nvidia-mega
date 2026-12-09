@@ -351,6 +351,7 @@ def build(
     widths=(),
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
+    gemm2_k128: bool = False,
 ) -> Bound:
     """A routed-expert GEMM pair per MoE layer; every rank agrees, or none is built."""
     m = model.model
@@ -363,6 +364,7 @@ def build(
         widths=widths,
         gemm2_pipe=gemm2_pipe,
         gemm2_registers=gemm2_registers,
+        gemm2_k128=gemm2_k128,
     )
 
 
@@ -375,6 +377,7 @@ def build_layers(
     widths=(),
     gemm2_pipe: bool = False,
     gemm2_registers: int = 0,
+    gemm2_k128: bool = False,
 ) -> Bound:
     """``build`` over a list of decoder layers (the target's, or the draft's stages),
     keyed by ``layer_id``. With ``shared_ll``, each built layer's shared expert on the
@@ -396,6 +399,8 @@ def build_layers(
     from sgl_nvidia_mega.deepseek_v41.sm103.moe.routed_expert_gemm import (
         SERVED_MAX_ROWS,
         RoutedExpertGemm,
+        gemm2_k128_applies,
+        max_ctas,
     )
 
     reason, slots = "", {}
@@ -410,6 +415,13 @@ def build_layers(
             if mlp.alt_stream is None or mlp.num_fused_shared_experts:
                 continue  # SGLang's dual-stream order does not apply
             weights, clamp, offset, deal_group = layer_weights(experts, method, deal)
+            use_k128 = gemm2_k128 and (
+                not widths
+                or any(
+                    gemm2_k128_applies(max_ctas(w, experts.top_k, weights[0].size(0)))
+                    for w in widths
+                )
+            )
             gemm = RoutedExpertGemm(
                 *weights,
                 clamp,
@@ -423,6 +435,7 @@ def build_layers(
                 gate_route_quant=gate_route_quant,
                 gemm2_pipe=gemm2_pipe,
                 gemm2_registers=gemm2_registers,
+                gemm2_k128=use_k128,
             )
             gate = gate_topk and gemm.gate_topk_kernel is not None and gate_applies(mlp)
             slots[i] = MoeSlot(mlp, gemm, gate=gate)
@@ -493,7 +506,7 @@ def _bind_shared(slots: dict, widths) -> str:
             if why:
                 skipped[i] = why
                 continue
-            slot.shared = shared_ll.SharedLL(slot.mlp, ROUTED_MAX_ROWS)
+            slot.shared = shared_ll.SharedLL(slot.mlp, ROUTED_MAX_ROWS, widths=widths)
             slot.shared.precompile(widths)
     except Exception as e:
         for slot in slots.values():

@@ -24,7 +24,18 @@ def clamp_input(value):
 
 
 @cute.jit
-def routed_situ(gate, up, beta, linear_beta, unused):
+def routed_situ(gate, up, beta, linear_beta, inv_beta, inv_linear_beta):
+    """The routed experts' FC1 SiTU with the parameters' FP32 reciprocals given at launch (one
+    reciprocal per launch, not per element, and no input clamps; the reference image computes
+    it this way, vLLM f4c96184): (beta * tanh(g * inv_beta) * sigmoid(g)) * (linear_beta *
+    tanh(u * inv_linear_beta)), the same operation sequence as ``routed_situ_runtime``."""
+    g = situ_gate(gate, beta, inv_beta)
+    u = situ_up(up, linear_beta, inv_linear_beta)
+    return situ_product(u, g)
+
+
+@cute.jit
+def routed_situ_runtime(gate, up, beta, linear_beta, unused):
     """TensorRT-LLM FC1 SiTU: runtime FP32 parameter reciprocals, two branches.
 
     Keep beta*tanh(g/beta)*sigmoid(g) separate from lb*tanh(u/lb);

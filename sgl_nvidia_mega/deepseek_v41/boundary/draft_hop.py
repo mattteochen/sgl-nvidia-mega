@@ -81,7 +81,16 @@ def layout_reason() -> str:
 
 
 def build(
-    stages, *, deadline_s: float, max_rows: int, final_collapse: bool = False
+    stages,
+    *,
+    deadline_s: float,
+    max_rows: int,
+    final_collapse: bool = False,
+    early_trigger: bool = False,
+    hop_b_start_trigger: bool = False,
+    publish_trigger_max_rows: int = 0,
+    mbarrier_exchange: bool = False,
+    tp8_cluster_tuning: bool = False,
 ) -> tuple[Optional[DraftHop], str]:
     """(the hop, "") or (None, why not). Collective over the TP group at (8, 2): a
     failure on any rank raises on every rank."""
@@ -105,7 +114,17 @@ def build(
     error, hop = "", None
     try:
         hop = _mailbox(
-            stages[0], top_k.pop(), group, deadline_s, max_rows, final_collapse
+            stages[0],
+            top_k.pop(),
+            group,
+            deadline_s,
+            max_rows,
+            final_collapse=final_collapse,
+            early_trigger=early_trigger,
+            hop_b_start_trigger=hop_b_start_trigger,
+            publish_trigger_max_rows=publish_trigger_max_rows,
+            mbarrier_exchange=mbarrier_exchange,
+            tp8_cluster_tuning=tp8_cluster_tuning,
         )
     except Exception as e:  # gathered, then raised on every rank
         error = f"{type(e).__name__}: {e}"
@@ -125,7 +144,13 @@ def _mailbox(
     group,
     deadline_s: float,
     max_rows: int,
+    *,
     final_collapse: bool = False,
+    early_trigger: bool = False,
+    hop_b_start_trigger: bool = False,
+    publish_trigger_max_rows: int = 0,
+    mbarrier_exchange: bool = False,
+    tp8_cluster_tuning: bool = False,
 ):
     from sgl_nvidia_mega.deepseek_v41.sm103 import all_reduce_mhc
 
@@ -141,5 +166,10 @@ def _mailbox(
         group=group.device_group,
         quantize_layer_input=True,
         residual_only=True,
+        early_trigger=early_trigger,
+        hop_b_start_trigger=hop_b_start_trigger,
+        publish_trigger_max_rows=publish_trigger_max_rows,
+        mbarrier_exchange=mbarrier_exchange,
         final_collapse=final_collapse,
+        tp8_cluster_tuning=tp8_cluster_tuning,
     )

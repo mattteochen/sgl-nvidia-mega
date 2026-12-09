@@ -7,6 +7,7 @@ per request. Verify never modifies that checkpoint or persistent convolution.
 The host must complete commit/restore before launching the next verify.
 """
 
+import logging
 from functools import cache
 
 import cutlass
@@ -36,26 +37,47 @@ SM103_TP8_VERIFY: dict = {
 }
 
 
+logger = logging.getLogger(__name__)
+
+
+def early_schedule(requests, queries, schedule):
+    """``schedule`` with early set (predecessor-independent loads before the PDL wait) where the
+    token-owned prologue runs: one token per CTA of the cluster, the condition KdaSplit's early
+    ReplaySSM path needs. The KDA in-projection releases this kernel late, behind a fence
+    (SplitKGemm late_release). Bitwise vs the same schedule without early."""
+    cluster = schedule[3] or (8 if requests == 1 else 4)
+    if queries == cluster and not schedule[0]:
+        return (1, *schedule[1:])
+    return schedule
+
+
 def verify_schedule(requests, queries, device, heads=None):
-    """GB300: (0, 8, 1 if Q > 8 else 2, 8), and the TP8 table above."""
+    """GB300: (0, 8, 1 if Q > 8 else 2, 8), and the TP8 table above; early where it applies."""
+    schedule = (0, 8, 1 if queries > 8 else 2, 8)
     capability = torch.cuda.get_device_capability(device)
     if capability == (10, 3) and heads == SM103_TP8_HEADS:
-        tactic = SM103_TP8_VERIFY.get((requests, queries))
-        if tactic is not None:
-            return tactic
-    return (0, 8, 1 if queries > 8 else 2, 8)
+        schedule = SM103_TP8_VERIFY.get((requests, queries), schedule)
+    return early_schedule(requests, queries, schedule)
 
 
 @cache
 @compile_factory
 def executable(specs, heads, requests, queries, mode, has_bias, device, schedule=None):
     args = tuple(fake(*spec) for spec in specs)
+    schedule = schedule or (0, 8, 1 if queries > 8 else 2, 8)
+    if schedule[0]:
+        logger.info(
+            "NVIDIA megakernel: KDA verify early Breq %d Q %d heads %d",
+            requests,
+            queries,
+            heads,
+        )
     kernel = KdaSplit(
         heads,
         requests,
         mode,
         has_bias,
-        schedule or (0, 8, 1 if queries > 8 else 2, 8),
+        schedule,
         queries,
         replayssm=True,
     )

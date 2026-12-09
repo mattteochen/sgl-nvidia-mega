@@ -255,6 +255,7 @@ def _fake_lm(trace: _Trace, *, num_layers=5, capture=(), dense=2, hidden=8):
             self.self_attn, self.mlp = Attn(i), Mlp(i)
             self.is_layer_sparse = i >= dense
             self._norm_quant = None  # gfx950 only
+            self._can_fuse_mega_moe_epilogue = lambda: False
             if i in capture:
                 self._is_layer_to_capture = True
 

@@ -3,8 +3,9 @@
 """MiniMax-M3.1-Flash megakernel: the target's spec (``spec``), its per-width slot
 plan (``plan``) and covered verify steps (``runtime``) of one to sixteen requests, the
 DSpark draft's spec (``draft``), step (``draft_step``) and proposal (``sampler``), and
-the SM103 kernels (``sm103``): MegaAttention, the token-parallel MoE, the draft
-backbone and the draft's Markov chain.
+the kernels: MegaAttention, the token-parallel MoE, the draft backbone and the draft's
+Markov chain, for SM103 (``sm103``) and SM107 (``sm107``, a copy changed for Rubin), one
+directory picked by ``kernels`` from the GPU.
 
 At one request (8 rows) slot ``mega`` runs every MoE layer on MegaAttention and the
 token-parallel MoE (operands from ``weights``). At 2-16 requests (16-128 rows) the
