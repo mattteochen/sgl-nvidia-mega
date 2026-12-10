@@ -93,11 +93,11 @@ class VerifyTail:
             reasons.append("grammar")
         if getattr(batch, "return_logprob", False):
             reasons.append("logprob")
-        if si.penalties is not None:
+        if getattr(si, "penalties", getattr(si, "step_penalties", None)) is not None:
             reasons.append("penalty")
         if si.logit_bias is not None:
             reasons.append("logit_bias")
-        if si.sampling_seeds is not None:
+        if getattr(si, "sampling_seeds", getattr(si, "sampling_seed", None)) is not None:
             reasons.append("seed")
         if not si.is_all_greedy and (
             getattr(si, "need_top_k_sampling", False)

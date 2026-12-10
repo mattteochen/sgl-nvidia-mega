@@ -103,7 +103,11 @@ def _tree_accept(
     predict_shape = list(next_token_logits.shape)[:-1]
     use_rejection_sampling = get_spec().speculative_use_rejection_sampling
     greedy = _verify_uses_greedy(
-        is_all_greedy=sampling_info.facts.all_greedy,
+        is_all_greedy=getattr(
+            getattr(sampling_info, "facts", None),
+            "all_greedy",
+            getattr(sampling_info, "is_all_greedy", False),
+        ),
         is_cpu=_is_cpu,
         is_hip=_is_hip,
         is_xpu=_is_xpu,
@@ -127,13 +131,26 @@ def _tree_accept(
             vocab_shard,
             local_keys=local_keys,
             temperatures=temperatures,
-            seeds=sampling_info.sampling_seeds,
+            seeds=getattr(
+                sampling_info,
+                "sampling_seeds",
+                getattr(sampling_info, "sampling_seed", None),
+            ),
         )
         if sharded_predict is None:
             # A local policy declines before consuming RNG. Rebuild the exact stock
             # logits, publish that mutation, and let the stock sampler consume RNG
             # in its original order.
-            next_token_logits = logits_output.gather_vocab_shard()
+            if hasattr(logits_output, "gather_vocab_shard"):
+                next_token_logits = logits_output.gather_vocab_shard()
+            else:
+                from sglang.srt.speculative.eagle_utils import gather_full_logits
+
+                next_token_logits = gather_full_logits(
+                    next_token_logits, vocab_shard, get_parallel().tp_group
+                )
+                logits_output.next_token_logits = next_token_logits
+                logits_output.next_token_logits_vocab_shard = None
             vocab_shard = None
     # The generic fused chain acceptance writes every verify output itself.
     chain = _chain_accept_applies(
@@ -313,7 +330,11 @@ def _tree_accept(
             top_k_renorm_prob,
             top_p_renorm_prob,
         )
-        if sampling_info.facts.need_min_p:
+        if getattr(
+            getattr(sampling_info, "facts", None),
+            "need_min_p",
+            getattr(sampling_info, "need_min_p_sampling", False),
+        ):
             target_probs = min_p_renorm_prob(
                 target_probs,
                 torch.repeat_interleave(
@@ -414,7 +435,20 @@ def _tree_accept(
                         local_keys=local_keys,
                     )
                     if bonus_predict is None:
-                        next_token_logits = logits_output.gather_vocab_shard()
+                        if hasattr(logits_output, "gather_vocab_shard"):
+                            next_token_logits = logits_output.gather_vocab_shard()
+                        else:
+                            from sglang.srt.speculative.eagle_utils import (
+                                gather_full_logits,
+                            )
+
+                            next_token_logits = gather_full_logits(
+                                next_token_logits,
+                                vocab_shard,
+                                get_parallel().tp_group,
+                            )
+                            logits_output.next_token_logits = next_token_logits
+                            logits_output.next_token_logits_vocab_shard = None
                         vocab_shard = None
                 if bonus_predict is None:
                     bonus_predict = sampling_argmax(next_token_logits)
@@ -650,11 +684,16 @@ def _draft_extend_for_decode(
     # Selected-row top-k remains worker-owned for both graph and eager
     # paths; the graph runner only moves the row selection before lm_head.
     if get_spec().speculative_use_rejection_sampling:
+        seed_kw = (
+            {"sampling_seeds": batch.sampling_info.sampling_seeds}
+            if hasattr(batch.sampling_info, "sampling_seeds")
+            else {"sampling_seed": getattr(batch.sampling_info, "sampling_seed", None)}
+        )
         ret_draft_probs, ret_topk_p, ret_topk_index = sample_draft_proposal(
             draft_logits_output.next_token_logits,
             batch.sampling_info.temperatures,
             batch.sampling_info.top_ks,
-            sampling_seeds=batch.sampling_info.sampling_seeds,
+            **seed_kw,
             positions=batch_result.new_seq_lens,
         )
     elif self.topk == 1 and _is_hip:

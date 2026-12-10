@@ -5,6 +5,7 @@ hooks. ``register`` adds only the hooks of the switches that are on."""
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import types
 
@@ -157,19 +158,29 @@ def after_init_cuda_graphs(result, self, *args, **kwargs):
 
 
 def around_forward_batch_generation(
-    original, self, batch, on_publish=None, pp_proxy_tensors=None
+    original, self, batch, on_publish=None, *args, **kwargs
 ):
     runner = getattr(self, "step_cuda_graph_runner", None)
     if runner is not None and not (
         batch.forward_mode.is_extend() or batch.is_extend_in_batch
     ):
         self.activate_step_by_batch(batch.seq_lens.shape[0])
+        if hasattr(self.target_worker, "sampling_barrier"):
+            pp_proxy_tensors = (
+                args[0] if args else kwargs.get("pp_proxy_tensors")
+            )
+            grammar_barrier = self.target_worker.sampling_barrier
+        else:
+            grammar_barrier = args[0] if len(args) >= 1 else kwargs.get("grammar_barrier")
+            pp_proxy_tensors = (
+                args[1] if len(args) >= 2 else kwargs.get("pp_proxy_tensors")
+            )
         out = runner.try_replay(
-            batch, on_publish, self.target_worker.sampling_barrier, pp_proxy_tensors
+            batch, on_publish, grammar_barrier, pp_proxy_tensors
         )
         if out is not None:
             return out
-    return original(self, batch, on_publish, pp_proxy_tensors)
+    return original(self, batch, on_publish, *args, **kwargs)
 
 
 def after_add_speculative(result, self, state, *args, **kwargs):
@@ -378,12 +389,18 @@ def hooks():
                 around_override("spec_simulated_accept_index"),
             ),
             (
-                "sglang.srt.sampling.host_verify_tree.HostVerifyTree.from_device",
+                "sglang.srt.sampling.host_verify_tree.HostVerifyTree.from_device"
+                if importlib.util.find_spec("sglang.srt.sampling.host_verify_tree")
+                is not None
+                else f"{_SPEC_UTILS}.GrammarTree.from_device",
                 "AROUND",
                 around_override("spec_grammar_tree_from_device"),
             ),
             (
-                "sglang.srt.sampling.grammar_mask.build_verify_grammar_mask",
+                "sglang.srt.sampling.grammar_mask.build_verify_grammar_mask"
+                if importlib.util.find_spec("sglang.srt.sampling.grammar_mask")
+                is not None
+                else f"{_SPEC_UTILS}.build_grammar_vocab_mask",
                 "AROUND",
                 around_override("spec_grammar_vocab_mask"),
             ),

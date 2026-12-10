@@ -479,32 +479,55 @@ class _GrammarStep:
     def _record_tree_ready(self) -> None:
         self.tree_ready.record()
 
-    def vocab_mask(self, original, *, grammars, tree, vocab_size, device):
-        grammar = next(g for g in grammars if g is not None)
+    def vocab_mask(
+        self,
+        original,
+        *,
+        tree,
+        device,
+        grammars=None,
+        vocab_size=None,
+        reqs=None,
+        sampling_info=None,
+        barrier=None,
+    ):
+        if grammars is not None:
+            grammar = next(g for g in grammars if g is not None)
+        else:
+            grammar = reqs[0].grammar
+            vocab_size = sampling_info.vocab_size
         host_mask = grammar.allocate_vocab_mask(
             vocab_size=vocab_size,
             batch_size=self.host_tree[2].numel(),
             device="cpu",
         )
         self.mask = torch.empty(host_mask.shape, dtype=host_mask.dtype, device=device)
+        if sampling_info is not None:
+            sampling_info.grammar_mask = None
         _check_host_copies()
         eager_on_graph(self._build_mask, capture_stub=lambda: self.mask)()
         return GrammarMask(grammar, self.mask)
 
     def _build_mask(self) -> torch.Tensor:
-        # The barrier, then grammar_mask.build_verify_grammar_mask, on the live batch.
-        from sglang.srt.sampling.grammar_mask import _generate_token_bitmask
-
         batch = self.runner._live_batch
         barrier = self.runner._live_grammar_barrier
         if barrier is not None:
             barrier()
         self.tree_ready.synchronize()
-        vocab_mask, _ = _generate_token_bitmask(
-            batch.sampling_info.grammars,
-            *self.host_tree,
-            batch.sampling_info.vocab_size,
-        )
+        try:
+            from sglang.srt.sampling.grammar_mask import _generate_token_bitmask
+
+            vocab_mask, _ = _generate_token_bitmask(
+                batch.sampling_info.grammars,
+                *self.host_tree,
+                batch.sampling_info.vocab_size,
+            )
+        except ModuleNotFoundError:
+            from sglang.srt.speculative.spec_utils import generate_token_bitmask
+
+            vocab_mask, _ = generate_token_bitmask(
+                batch.reqs, *self.host_tree, batch.sampling_info.vocab_size
+            )
         self.mask.copy_(vocab_mask, non_blocking=True)
         batch.sampling_info.grammar_mask = None
         return self.mask
@@ -697,7 +720,14 @@ class EagleStepCudaGraphRunner:
         sampling_info = batch.sampling_info
         if sampling_info.has_custom_logit_processor:
             return "custom logit processor"
-        if sampling_info.penalties is not None:
+        if (
+            getattr(
+                sampling_info,
+                "penalties",
+                getattr(sampling_info, "step_penalties", None),
+            )
+            is not None
+        ):
             return "penalties"
         if sampling_info.logit_bias is not None:
             return "logit bias"
@@ -789,7 +819,7 @@ class EagleStepCudaGraphRunner:
             while len(self._warmup_counts) > _MAX_WARMUP_KEYS:
                 self._warmup_counts.pop(next(iter(self._warmup_counts)))
             if warmed + 1 == _NUM_WARMUP_STEPS:
-                return self._probe_step(key, batch, on_publish)
+                return self._probe_step(key, batch, on_publish, grammar_barrier)
             return None
         self._warmup_counts[key] = warmed
         if self._memory_retry_at.get(key, 0) > self._num_steps_seen:
@@ -801,21 +831,28 @@ class EagleStepCudaGraphRunner:
 
     # ------------------------------------------------------- warmup probe
 
-    def _run_regular_step(self, batch, on_publish, pp_proxy_tensors):
+    def _run_regular_step(self, batch, on_publish, grammar_barrier, pp_proxy_tensors):
         self._in_worker_call = True
         try:
+            if hasattr(self.worker.target_worker, "sampling_barrier"):
+                return self.worker.forward_batch_generation(
+                    batch,
+                    on_publish=on_publish,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                )
             return self.worker.forward_batch_generation(
                 batch,
                 on_publish=on_publish,
+                grammar_barrier=grammar_barrier,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
         finally:
             self._in_worker_call = False
 
-    def _probe_step(self, key, batch, on_publish):
+    def _probe_step(self, key, batch, on_publish, grammar_barrier=None):
         """Run a regular step while counting its per-stage graph replays."""
         with ChildGraphCapture(splice=False) as probe:
-            result = self._run_regular_step(batch, on_publish, None)
+            result = self._run_regular_step(batch, on_publish, grammar_barrier, None)
         reason = None
         if probe.num_graphs != _NUM_STAGE_GRAPHS:
             reason = (
@@ -988,16 +1025,24 @@ class EagleStepCudaGraphRunner:
             ):
                 # The replay runs the barrier (_GrammarStep._build_mask), not the capture.
                 target_worker = self.worker.target_worker
-                barrier, target_worker.sampling_barrier = (
-                    target_worker.sampling_barrier,
-                    None,
-                )
-                try:
-                    result = self.worker.forward_batch_generation(
-                        capture_batch, on_publish=None, pp_proxy_tensors=None
+                if hasattr(target_worker, "sampling_barrier"):
+                    barrier, target_worker.sampling_barrier = (
+                        target_worker.sampling_barrier,
+                        None,
                     )
-                finally:
-                    target_worker.sampling_barrier = barrier
+                    try:
+                        result = self.worker.forward_batch_generation(
+                            capture_batch, on_publish=None, pp_proxy_tensors=None
+                        )
+                    finally:
+                        target_worker.sampling_barrier = barrier
+                else:
+                    result = self.worker.forward_batch_generation(
+                        capture_batch,
+                        on_publish=None,
+                        grammar_barrier=None,
+                        pp_proxy_tensors=None,
+                    )
                 ring_next_token_ids.index_copy_(
                     0, ring_slot, result.next_token_ids[None]
                 )
