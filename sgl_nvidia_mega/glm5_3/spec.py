@@ -38,6 +38,7 @@ import importlib.util
 import logging
 
 try:
+    import sglang.kernels.plugin_kernels.nvidia.spec as _host_spec
     from sglang.kernels.plugin_kernels.nvidia.spec import (
         Feature,
         MegakernelSpec,
@@ -46,6 +47,7 @@ try:
         Requirements,
     )
 except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
+    import sglang.srt.megakernels.spec as _host_spec
     from sglang.srt.megakernels.spec import (
         Feature,
         MegakernelSpec,
@@ -143,8 +145,21 @@ SGLANG_READS = {
 }
 
 ARCHITECTURE = "GlmMoeDsaForCausalLM"
-# the SGLang megakernel contract this spec is written against
-API_VERSION = 4
+# The SGLang megakernel contract this spec is written against: API 4 changed
+# VerifySamplingView.logit_bias to Optional[VerifyLogitBiasView] and API 3 added
+# VerifyPenaltiesView; GB300 steps do not read either and sm107 checks via getattr,
+# so API 2 and 3 hosts remain compatible alongside API 4 (main).
+API_VERSION = (
+    4
+    if hasattr(_host_spec, "VerifyLogitBiasView")
+    or (
+        hasattr(_host_spec, "SpeculativeRuntimeHooks")
+        and not hasattr(_host_spec, "PostVerifyStrategy")
+    )
+    else 3
+    if hasattr(_host_spec, "VerifyPenaltiesView")
+    else 2
+)
 
 # The co-resident cooperative grid the served kernels need at one CTA per SM: the
 # 9-16-row MoE fold hop (sm103/hop/moe_fold.py, MoeFoldArBsum) launches rows x CLUSTER
