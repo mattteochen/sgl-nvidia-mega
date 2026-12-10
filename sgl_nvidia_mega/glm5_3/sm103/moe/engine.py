@@ -57,6 +57,7 @@ from cutlass.memory import SmemAllocator
 from ..primitives import ptx_core as C
 from ..primitives import ptx_tc as T
 from . import _core_ptx as P
+from . import _localize as LZ
 from .constants import HIDDEN, NUM_EXPERTS, TOP_K
 
 # --------------------------------------------------------- geometry shared by the modes
@@ -236,6 +237,7 @@ class Nvfp4MoeSmallM:
         merge: bool = True,
         pre: int = 1,
         quarters: int = 4,
+        localize: int = 0,
     ):
         self.mode = mode
         self.g = _Geometry(mode)
@@ -243,8 +245,15 @@ class Nvfp4MoeSmallM:
         self.merge = merge
         self.pre = int(pre)
         self.quarters = int(quarters)
+        self.localize = int(localize)
         if self.quarters not in (4, 8):
             raise ValueError(f"small-M MoE: quarters {quarters} (4 or 8)")
+        if self.localize < 0 or (
+            self.localize and (not shared or not merge or self.quarters != 4)
+        ):
+            raise ValueError(
+                "small-M MoE: localize needs quarters=4, the shared expert, and merge"
+            )
         self.q_shift = 2 if self.quarters == 4 else 3
         self.q_mask = self.quarters - 1
         self.fc1_rows = 128 * self.quarters
@@ -261,6 +270,8 @@ class Nvfp4MoeSmallM:
             out["pre"] = self.pre
         if self.quarters != 4:
             out["quarters"] = self.quarters
+        if self.localize:
+            out["localize"] = self.localize
         return out
 
     @cute.jit
@@ -562,6 +573,56 @@ class Nvfp4MoeSmallM:
         self.ring_tail(misc, it)
 
     @cute.jit
+    def local_slot(self, misc, ncl, pre, incl, d, lane, err, gsh):
+        """``localize``, after the id loads: wait for the slot (a shared slot's first
+        ring chunks were issued by the scale-factor warp), write the unit records.
+        Returns (units, chunks already in the ring)."""
+        vd, vr, vn0 = LZ.wait_slot(misc + self.g.m_stab)
+        if vr < 2:
+            pre = Int32(RING)
+        return self.local_units(misc, (vd, vr, vn0, ncl), incl, d, lane, err, gsh), pre
+
+    @cute.jit
+    def local_units(self, misc, lc, incl, d, lane, err, gsh):
+        """``localize``: this cluster's unit records from its virtual slot (``lc`` = (vd,
+        vr, n_0, N)) over the ascending expert list (``incl``: inclusive expert counts
+        of words 0..7 in lanes 0..7; domain 0 = words 0..3), lane k writing entry k; g2
+        also the group mask (``gsh`` for the shared quarter). Returns the unit count."""
+        g = self.g
+        vd, vr, n0, ncl = lc
+        d0 = cute.arch.shuffle_sync(incl, 3)
+        if d0 > d:
+            d0 = d
+        u0 = 4 * d0
+        nraw, cdie, u = LZ.slot_entry(
+            vd, vr, n0, ncl, self.localize, u0, 4 * (d - d0), lane
+        )
+        nunits = min(nraw, g.max_units)
+        if (lane == 0) & (nraw > g.max_units):
+            P.atom_or_global(err, ERR_UNIT_CAP)
+        if lane < nunits:
+            unit = misc + g.m_units + lane * g.unit_bytes
+            if (vr < 2) & (lane == 0):
+                C.st_shared_u32(unit + g.u_e, Int32(-1))
+                C.st_shared_u32(unit + g.u_j, 2 * vd + vr)
+                C.st_shared_u32(unit + g.u_sh, Int32(1))
+                if cutlass.const_expr(g.two):
+                    C.st_shared_u32(unit + g.u_gm, gsh)
+            else:
+                code = u0 * cdie + u
+                C.st_shared_u32(
+                    unit + g.u_e, C.ld_shared_u32(misc + g.m_elist + 4 * (code >> 2))
+                )
+                C.st_shared_u32(unit + g.u_j, code & 3)
+                C.st_shared_u32(unit + g.u_sh, Int32(0))
+                if cutlass.const_expr(g.two):
+                    C.st_shared_u32(
+                        unit + g.u_gm,
+                        C.ld_shared_u32(misc + g.m_egm + 4 * (code >> 2)),
+                    )
+        return nunits
+
+    @cute.jit
     def unit0_rest(self, tmap_ptr, sf13, base, misc, crank, e0, j0, policy):
         """``pre`` = 3: unit 0's FC1 chunks 1, 2 into ring slots 1, 2 (unit 0 is
         routed only on a routed cluster, whose ring is empty)."""
@@ -645,19 +706,24 @@ class Nvfp4MoeSmallM:
         cl,
         my_sh,
         lane,
+        lc=None,
     ):
         g = self.g
         policy = C.l2_policy("evict_first")
-        pre = self.pre_issue(shpack, base, misc, crank, cl, my_sh, lane, policy)
-        if lane == 0:
-            C.mbarrier_arrive_expect_tx(misc + g.b_sbar, g.sched_bytes)
-            C.bulk_copy_g2s(
-                misc + g.m_stab,
-                sched + Int64(cl) * g.sched_bytes,
-                g.sched_bytes,
-                misc + g.b_sbar,
-                C.l2_policy("evict_last"),
-            )
+        if cutlass.const_expr(self.localize != 0):
+            pre = Int32(0)  # a shared slot's chunks: the scale-factor warp
+        else:
+            pre = self.pre_issue(shpack, base, misc, crank, cl, my_sh, lane, policy)
+        if cutlass.const_expr(not self.localize):
+            if lane == 0:
+                C.mbarrier_arrive_expect_tx(misc + g.b_sbar, g.sched_bytes)
+                C.bulk_copy_g2s(
+                    misc + g.m_stab,
+                    sched + Int64(cl) * g.sched_bytes,
+                    g.sched_bytes,
+                    misc + g.b_sbar,
+                    C.l2_policy("evict_last"),
+                )
         C.pdl_wait()
         nid = rows * TOP_K
         e = Int32(0x7FFFFFFF)
@@ -685,32 +751,35 @@ class Nvfp4MoeSmallM:
         if (lane == 0) & (d_raw > TOP_K * rows):
             P.atom_or_global(err, ERR_BAD_ID)
         d = min(d_raw, TOP_K * rows)
-        if cutlass.const_expr(self.pre == 3):
+        if cutlass.const_expr(self.pre == 3 and not self.localize):
             pre3 = self.unit0_early(
                 tmap_ptr, sf13, base, misc, crank, d, word, incl, cnt, lane, policy
             )
         self.write_elist(misc, word, incl - cnt, lane, word, word, 1)
         cute.arch.sync_warp()
-        self.wait_schedule(misc)
-        row = misc + g.m_stab + 2 * g.sched_row * d
-        nunits = P.ld_shared_s16(row)
-        if lane < nunits:
-            code = P.ld_shared_s16(row + 2 + 2 * lane)
-            unit = misc + g.m_units + lane * g.unit_bytes
-            if code < 0:
-                C.st_shared_u32(unit + g.u_e, Int32(-1))
-                C.st_shared_u32(unit + g.u_j, cl)
-                C.st_shared_u32(unit + g.u_sh, Int32(1))
-            else:
-                C.st_shared_u32(
-                    unit + g.u_e,
-                    C.ld_shared_u32(misc + g.m_elist + 4 * (code >> self.q_shift)),
-                )
-                C.st_shared_u32(unit + g.u_j, code & self.q_mask)
-                C.st_shared_u32(unit + g.u_sh, Int32(0))
+        if cutlass.const_expr(self.localize != 0):
+            nunits, pre = self.local_slot(misc, lc, pre, incl, d, lane, err, 0)
+        else:
+            self.wait_schedule(misc)
+            row = misc + g.m_stab + 2 * g.sched_row * d
+            nunits = P.ld_shared_s16(row)
+            if lane < nunits:
+                code = P.ld_shared_s16(row + 2 + 2 * lane)
+                unit = misc + g.m_units + lane * g.unit_bytes
+                if code < 0:
+                    C.st_shared_u32(unit + g.u_e, Int32(-1))
+                    C.st_shared_u32(unit + g.u_j, cl)
+                    C.st_shared_u32(unit + g.u_sh, Int32(1))
+                else:
+                    C.st_shared_u32(
+                        unit + g.u_e,
+                        C.ld_shared_u32(misc + g.m_elist + 4 * (code >> self.q_shift)),
+                    )
+                    C.st_shared_u32(unit + g.u_j, code & self.q_mask)
+                    C.st_shared_u32(unit + g.u_sh, Int32(0))
         cute.arch.sync_warp()
         pre0 = Int32(0)
-        if cutlass.const_expr(self.pre == 3):
+        if cutlass.const_expr(self.pre == 3 and not self.localize):
             pre0 = pre3
         if lane == 0:
             if nunits > 0:  # noqa: SIM102
@@ -786,20 +855,25 @@ class Nvfp4MoeSmallM:
         cl,
         my_sh,
         lane,
+        lc=None,
     ):
         g = self.g
         mb = rows - ma
         policy = C.l2_policy("evict_first")
-        pre = self.pre_issue(shpack, base, misc, crank, cl, my_sh, lane, policy)
-        if lane == 0:
-            C.mbarrier_arrive_expect_tx(misc + g.b_sbar, g.sched_bytes)
-            C.bulk_copy_g2s(
-                misc + g.m_stab,
-                sched + Int64(cl) * g.sched_bytes,
-                g.sched_bytes,
-                misc + g.b_sbar,
-                C.l2_policy("evict_last"),
-            )
+        if cutlass.const_expr(self.localize != 0):
+            pre = Int32(0)  # a shared slot's chunks: the scale-factor warp
+        else:
+            pre = self.pre_issue(shpack, base, misc, crank, cl, my_sh, lane, policy)
+        if cutlass.const_expr(not self.localize):
+            if lane == 0:
+                C.mbarrier_arrive_expect_tx(misc + g.b_sbar, g.sched_bytes)
+                C.bulk_copy_g2s(
+                    misc + g.m_stab,
+                    sched + Int64(cl) * g.sched_bytes,
+                    g.sched_bytes,
+                    misc + g.b_sbar,
+                    C.l2_policy("evict_last"),
+                )
         C.pdl_wait()
         # lane l holds (token l >> 3, slot l & 7) of request A and of request B
         ea = Int32(0x7FFFFFFF)
@@ -841,7 +915,7 @@ class Nvfp4MoeSmallM:
         incl = self.scan8(cnt, lane)
         d0 = cute.arch.shuffle_sync(incl, 7)
         pre0 = Int32(0)
-        if cutlass.const_expr(self.merge):
+        if cutlass.const_expr(self.merge and not self.localize):
             # unit 0 resolved from the schedule row and the union bitmap; its first
             # copies issue now
             self.wait_schedule(misc)
@@ -902,34 +976,44 @@ class Nvfp4MoeSmallM:
             P.atom_or_global(err, ERR_BAD_ID)
         d = min(d, g.max_list)
         cute.arch.sync_warp()
-        self.wait_schedule(misc)
-        row = misc + g.m_stab + 2 * g.sched_row * d
-        nraw = P.ld_shared_s16(row)
-        nunits = min(nraw, g.max_units)
-        if (lane == 0) & (nraw > g.max_units):
-            P.atom_or_global(err, ERR_UNIT_CAP)
         gmu = Int32(0)
-        if lane < nunits:
-            code = P.ld_shared_s16(row + 2 + 2 * lane)
-            unit = misc + g.m_units + lane * g.unit_bytes
-            if code < 0:
-                C.st_shared_u32(unit + g.u_e, Int32(-1))
-                C.st_shared_u32(unit + g.u_j, cl)
-                C.st_shared_u32(unit + g.u_sh, Int32(1))
-                gmu = Int32(1)
-                if mb > 0:
-                    gmu = Int32(3)
-            else:
-                C.st_shared_u32(
-                    unit + g.u_e,
-                    C.ld_shared_u32(misc + g.m_elist + 4 * (code >> self.q_shift)),
-                )
-                C.st_shared_u32(unit + g.u_j, code & self.q_mask)
-                C.st_shared_u32(unit + g.u_sh, Int32(0))
+        if cutlass.const_expr(self.localize != 0):
+            gsh = Int32(1)
+            if mb > 0:
+                gsh = Int32(3)
+            nunits, pre = self.local_slot(misc, lc, pre, incl, d, lane, err, gsh)
+            if lane < nunits:
                 gmu = Int32(
-                    C.ld_shared_u32(misc + g.m_egm + 4 * (code >> self.q_shift))
+                    C.ld_shared_u32(misc + g.m_units + lane * g.unit_bytes + g.u_gm)
                 )
-            C.st_shared_u32(unit + g.u_gm, gmu)
+        else:
+            self.wait_schedule(misc)
+            row = misc + g.m_stab + 2 * g.sched_row * d
+            nraw = P.ld_shared_s16(row)
+            nunits = min(nraw, g.max_units)
+            if (lane == 0) & (nraw > g.max_units):
+                P.atom_or_global(err, ERR_UNIT_CAP)
+            if lane < nunits:
+                code = P.ld_shared_s16(row + 2 + 2 * lane)
+                unit = misc + g.m_units + lane * g.unit_bytes
+                if code < 0:
+                    C.st_shared_u32(unit + g.u_e, Int32(-1))
+                    C.st_shared_u32(unit + g.u_j, cl)
+                    C.st_shared_u32(unit + g.u_sh, Int32(1))
+                    gmu = Int32(1)
+                    if mb > 0:
+                        gmu = Int32(3)
+                else:
+                    C.st_shared_u32(
+                        unit + g.u_e,
+                        C.ld_shared_u32(misc + g.m_elist + 4 * (code >> self.q_shift)),
+                    )
+                    C.st_shared_u32(unit + g.u_j, code & self.q_mask)
+                    C.st_shared_u32(unit + g.u_sh, Int32(0))
+                    gmu = Int32(
+                        C.ld_shared_u32(misc + g.m_egm + 4 * (code >> self.q_shift))
+                    )
+                C.st_shared_u32(unit + g.u_gm, gmu)
         # exchanges of this cluster (one per (unit, group)), the same in its four CTAs
         nx = P.popc(gmu)
         for o in (16, 8, 4, 2, 1):
@@ -2092,6 +2176,16 @@ class Nvfp4MoeSmallM:
         # other shape
         P.trap_if(Int32(cute.arch.cluster_size() != CLUSTER))
         C.pdl_launch_dependents()
+        claim = Int32(0)
+        ldie = Int32(0)
+        ln0 = Int32(0)
+        ncl = Int32(0)
+        if cutlass.const_expr(self.localize != 0):
+            gx, _, _ = cute.arch.grid_dim()
+            ncl = Int32(gx) // CLUSTER
+            # (the scale-factor warp's lane 0 claims: it is idle until the unit table)
+            if (tid == 32 * SF_WARP) & (crank == 0):
+                claim, ldie, ln0 = LZ.claim_issue(sched, ncl)
         if tid == 0:
             for s in cutlass.range_constexpr(RING):
                 C.mbarrier_init(misc + g.b_full + 8 * s, 1)
@@ -2117,7 +2211,12 @@ class Nvfp4MoeSmallM:
                 C.mbarrier_init(misc + g.b_pfree + 8 * p, g.pfree_count)
                 if cutlass.const_expr(g.two):
                     C.mbarrier_init(misc + g.b_consumed + 8 * p, 4)
+            if cutlass.const_expr(self.localize != 0):
+                C.mbarrier_init(misc + g.m_stab + LZ.L_BCLAIM, 1)
             C.fence_mbarrier_init_release_cluster()
+            if cutlass.const_expr(self.localize != 0):
+                if crank != 0:
+                    C.mbarrier_arrive_expect_tx(misc + g.m_stab + LZ.L_BCLAIM, 16)
         if warp == 1:
             T.tmem_alloc(misc + g.m_tmem, 512)
         T.tc_fence_before()
@@ -2127,7 +2226,33 @@ class Nvfp4MoeSmallM:
         # TMEM base, read by every thread once the allocation is visible
         tm = Int32(C.ld_shared_u32(misc + g.m_tmem))
         my_sh = Int32(0)
-        if cl < self.sh_clusters:
+        lc = None
+        if cutlass.const_expr(self.localize != 0):
+            # the slot arrives while the warps start; only the producer needs it
+            lc = ncl
+            if warp == SF_WARP:
+                # the peers' barriers are initialized (fence + arrive above)
+                cute.arch.cluster_wait()
+                if (lane == 0) & (crank == 0):
+                    LZ.claim_publish(
+                        sched, ncl, claim, ldie, ln0, misc + g.m_stab, CLUSTER
+                    )
+                cute.arch.sync_warp()
+                # a shared slot's first chunks issue as soon as the slot is known, from
+                # this warp (idle until the unit table), whatever the dependency wait
+                vd, vr, _ = LZ.wait_slot(misc + g.m_stab)
+                if vr < 2:
+                    self.pre_issue(
+                        shpack,
+                        base,
+                        misc,
+                        crank,
+                        2 * vd + vr,
+                        Int32(1),
+                        lane,
+                        C.l2_policy("evict_first"),
+                    )
+        elif cl < self.sh_clusters:
             my_sh = Int32(1)
         if warp == 0:
             if cutlass.const_expr(g.two):
@@ -2147,6 +2272,7 @@ class Nvfp4MoeSmallM:
                     cl,
                     my_sh,
                     lane,
+                    lc,
                 )
             else:
                 self.producer_g1(
@@ -2164,6 +2290,7 @@ class Nvfp4MoeSmallM:
                     cl,
                     my_sh,
                     lane,
+                    lc,
                 )
         elif warp == 1:
             self.mma_warp(base, misc)
@@ -2222,7 +2349,11 @@ class Nvfp4MoeSmallM:
                     lane,
                     tid,
                 )
-        if (warp < 2) | (warp == SF_WARP):
+        if cutlass.const_expr(self.localize != 0):
+            # the scale-factor warp waited before the claim push
+            if warp < 2:
+                cute.arch.cluster_wait()
+        elif (warp < 2) | (warp == SF_WARP):
             cute.arch.cluster_wait()
         T.tc_fence_before()
         cute.arch.sync_threads()

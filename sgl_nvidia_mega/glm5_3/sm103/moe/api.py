@@ -50,6 +50,9 @@ ENGINE_SMEM = {"g1": 227440, "g2": 229968, "g4": 223664}
 #                             in ring slot 3 right after the id loads; n = 1: unrolled
 #                             quantization, n = 2..4: rolled, n - 1 warp tiles per iteration
 #   ..._MOE16_SNAKE=1         snake order of the routed experts over the routed clusters
+# SGLANG_NVIDIA_MEGAKERNEL_GLM_MOE_LOCALIZE=1 (``locality.py``): the die-local forms
+# (``engine`` / ``engine16`` ``localize``) over weights homed per locality domain; the
+# glue decides at build whether the device can.
 MOE16_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_MOE16_"
 # Opt-in form of the one- and two-request engines (modes g1 / g2), read at build; the
 # default is the served form and the form leaves each output bit unchanged.
@@ -64,12 +67,13 @@ def _env_int(name: str, default: int) -> int:
     return int(raw) if raw else default
 
 
-def g4_knobs() -> dict:
-    """The g4 engine's build-time choices from the environment (defaults: served)."""
+def g4_knobs(localize: bool = False) -> dict:
+    """The g4 engine's build-time choices from the environment (defaults: served);
+    ``localize``: the die-local form, its slot weight the shared-quarter weight."""
     from .engine import LOOKAHEAD
     from .engine16 import RECV_BUFS
 
-    return {
+    k = {
         "xpipe": _env_int("XPIPE", 0) != 0,
         "recv_bufs": _env_int("RECV_BUFS", RECV_BUFS),
         "lookahead": _env_int("LOOKAHEAD", LOOKAHEAD),
@@ -78,6 +82,32 @@ def g4_knobs() -> dict:
         "xgate": _env_int("XGATE", 0) != 0,
         "xtma": _env_int("XTMA", 0),
     }
+    if localize:
+        k["localize"] = max(1, g4_schedule_knobs()["shared_weight"])
+    return k
+
+
+# the die-local g1 / g2 forms' shared-quarter weight (the stock tables' cap rule counts
+# a shared quarter as three routed units)
+G12_SHARED_WEIGHT = 3
+
+
+def schedule_checks(nclusters: int, n0: dict) -> list:
+    """(N, n_0, shared weight, unit cap, max distinct experts) of every die-local grid:
+    g4 at N, g2 at N, g1 at N and at min(N, 32) (one-row steps)."""
+    from .engine import _Geometry
+
+    sw4 = max(1, g4_schedule_knobs()["shared_weight"])
+    g1, g2 = _Geometry("g1"), _Geometry("g2")
+    out = [
+        (nclusters, n0[nclusters], sw4, 17, 128),
+        (nclusters, n0[nclusters], G12_SHARED_WEIGHT, g2.max_units, g2.max_list),
+        (nclusters, n0[nclusters], G12_SHARED_WEIGHT, g1.max_units, g1.max_list),
+    ]
+    n32 = min(nclusters, 32)
+    if n32 != nclusters:
+        out.append((n32, n0[n32], G12_SHARED_WEIGHT, g1.max_units, g1.max_list))
+    return out
 
 
 def g4_schedule_knobs() -> dict:
@@ -136,6 +166,8 @@ class LayerTensors:
     g2_alpha: torch.Tensor  # FP32 [256]
     gs1: float  # 1 / FC1 input scale
     gs2: float  # 1 / FC2 input scale
+    # uint8 [LOC_BYTES]: the layer's locality block (die-local forms only)
+    loc: torch.Tensor | None = None
 
     def check(self, quarters: int = 4) -> None:
         def need(ok: bool, what: str) -> None:
@@ -235,9 +267,10 @@ def compile_specs(
     quarters: int = 4,
     include_g4: bool | None = None,
     pre3_default: bool = False,
+    localize: bool = False,
 ) -> dict[str, tuple[object, tuple]]:
     """The served compile units: name -> (kernel object, example arguments for
-    ``cute.compile``)."""
+    ``cute.compile``); ``localize``: the die-local forms (quarters=4 only)."""
     from cutlass import Float32, Int32, Int64
     from cutlass.cute.runtime import make_fake_stream
 
@@ -248,6 +281,8 @@ def compile_specs(
 
     if include_g4 is None:
         include_g4 = quarters == 4
+    if localize and quarters != 4:
+        raise ValueError("small-M MoE: localize requires quarters=4")
 
     z = Int64(0)
     one = Float32(1.0)
@@ -280,12 +315,21 @@ def compile_specs(
 
     k12 = (
         {"pre": 3}
-        if pre3_default and not os.environ.get(MOE_PRE3_ENV, "").strip()
-        else g12_knobs()
+        if pre3_default
+        and not localize
+        and not os.environ.get(MOE_PRE3_ENV, "").strip()
+        else g12_knobs(localize=localize)
     )
+    lw = G12_SHARED_WEIGHT if localize else 0
     specs: dict[str, tuple[object, tuple]] = {
-        "g1": (Nvfp4MoeSmallM("g1", shared, quarters=quarters, **k12), eng(4, 4)),
-        "g2": (Nvfp4MoeSmallM("g2", shared, quarters=quarters, **k12), eng(8, 4)),
+        "g1": (
+            Nvfp4MoeSmallM("g1", shared, quarters=quarters, localize=lw, **k12),
+            eng(4, 4),
+        ),
+        "g2": (
+            Nvfp4MoeSmallM("g2", shared, quarters=quarters, localize=lw, **k12),
+            eng(8, 4),
+        ),
         "finalize": (
             MoeFinalize(shared, quarters=quarters),
             (z, z, z, z, z, z, Int32(1), make_fake_stream()),
@@ -297,7 +341,7 @@ def compile_specs(
     }
     if include_g4:
         specs["g4"] = (
-            Nvfp4MoeSmallM16(shared, **g4_knobs()),
+            Nvfp4MoeSmallM16(shared, **g4_knobs(localize)),
             eng(16, pack_rows((4, 4, 4, 4))),
         )
     return specs
@@ -309,7 +353,9 @@ class SmallMMoe:
     ``compiled``: name -> compiled callable for the names of ``compile_specs``;
     ``nclusters``: the engine grid in 4-CTA clusters (at least 31 for quarters=4,
     at least 36 for quarters=8 g2; with fewer, the schedule tables do not fit and
-    the constructor raises ``ValueError``)."""
+    the constructor raises ``ValueError``). ``localize``: the engines are the
+    die-local forms, which read each layer's locality block (``LayerTensors.loc``)
+    in place of the schedule tables."""
 
     def __init__(
         self,
@@ -318,6 +364,7 @@ class SmallMMoe:
         device: torch.device,
         shared: bool = True,
         quarters: int = 4,
+        localize: bool = False,
     ) -> None:
         min_sh = 2 * quarters
         if shared and nclusters < min_sh:
@@ -329,6 +376,7 @@ class SmallMMoe:
         self.shared = shared
         self.quarters = int(quarters)
         self.device = device
+        self.localize = localize
         self.scratch = Scratch(device, quarters=self.quarters)
         sk = g4_schedule_knobs()
         self.tables = {}
@@ -380,6 +428,8 @@ class SmallMMoe:
                 "small-M MoE: x bf16 [M, 6144], ids int32 [M, 8], "
                 "weights fp32 [M, 8], contiguous"
             )
+        if self.localize and layer.loc is None:
+            raise ValueError("small-M MoE: the die-local engine needs the layer's loc")
         if self.shared and layer.shared_pack is None:
             raise ValueError(
                 "small-M MoE: this launcher runs the shared expert; "
@@ -420,7 +470,7 @@ class SmallMMoe:
                 Int32(m),
                 Int32(split),
                 p(sc.err),
-                p(self.tables[(mode, nc)]),
+                p(layer.loc if self.localize else self.tables[(mode, nc)]),
                 p(sc.shared_partials),
                 p(sc.partials),
                 p(sc.slot_ids),
