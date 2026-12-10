@@ -35,17 +35,31 @@ from typing import Tuple
 from sgl_nvidia_mega.glm5_3.ll import gemm_plan
 from sgl_nvidia_mega.glm5_3.ll.target import Target
 
-# GB300's GEMM plan without the router's split-K ranges. The kernels are the same
-# (TGV: SGLang's CuTe DSL kernel, which has a 10.7 path; split-K: the vendored copy),
-# and every split-K tactic still fits one wave of 212 SMs with 16 GPCs assumed (at most
-# 96 CTAs against 164). The router keeps SGLang's gate: its split-K logits passed the
-# router-vs-cuBLAS bound on Rubin but missed the separate FP64 comparison (error to
-# FP64 at most 1.5x cuBLAS's plus 1e-6) at 18 and 20 rows, where Rubin's cuBLAS is
-# closer to FP64 than GB300's. Those ranges start at 17 rows; one or two requests at
-# 3-6 tokens never reach them. The crossovers against SGLang's GEMM are GB300
-# measurements.
+# Opt-in env var to enable router split-K at M >= 17 on Rubin (SM107, 212 SMs / 16 GPCs).
+RUBIN_ROUTER_SPLITK_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_RUBIN_ROUTER_SPLITK"
+
+
+def _rubin_entry(e: gemm_plan.Entry) -> gemm_plan.Entry:
+    # On Rubin (SM107), TGV beats cuBLAS on lm_head (38720, 6144) at M=1 (draft decode)
+    # while cuBLAS beats TGV at M >= 2 (verify). Preserve shared_gate_up/shared_down
+    # TGV ranges at M=9..32.
+    if e.role == "lm_head" and e.shape == (38720, 6144):
+        return gemm_plan.Entry(
+            e.role,
+            e.shape,
+            (gemm_plan.Range(1, 1, gemm_plan.TGV),),
+            preferred=e.preferred,
+        )
+    return e
+
+
+# GB300's GEMM plan adapted for Rubin:
+# - router split-K omitted by default (opt-in via RUBIN_ROUTER_SPLITK_ENV=1; every
+#   split-K tactic fits 1 wave on 212 SMs / 16 GPCs: <= 96 CTAs vs 164).
+# - lm_head (38720, 6144) capped to M=1 TGV (cuBLAS wins at M >= 2 on SM107).
+# - shared_gate_up / shared_down keep M=9..32 TGV ranges.
 GEMM_PLAN: Tuple[gemm_plan.Entry, ...] = tuple(
-    e for e in gemm_plan.PLAN if e.role != "router"
+    _rubin_entry(e) for e in gemm_plan.PLAN if e.role != "router"
 )
 
 RUBIN = Target(

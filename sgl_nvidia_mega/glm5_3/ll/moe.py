@@ -320,7 +320,7 @@ class LlMoeFamily:
         self.sm103_fn: Dict[str, object] = {}
         self._sm103_keep: list = []
         self.sm103_packed_fn: Dict[str, object] = {}
-        self.sm103_packed_nc: int = 36
+        self.sm103_packed_nc: int = 0
         self.sm103_packed_out: Optional[torch.Tensor] = None
         self.sm103_packed_ids: Optional[torch.Tensor] = None
         self.sm103_packed_wts: Optional[torch.Tensor] = None
@@ -335,7 +335,7 @@ class LlMoeFamily:
         if (
             (not want_small and not want_packed)
             or self.tp != 4
-            or self.sm != (10, 3)
+            or self.sm not in ((10, 3), (10, 7))
             or not self.layers
         ):
             return

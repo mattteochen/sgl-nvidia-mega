@@ -1493,7 +1493,11 @@ struct GlmLLMnnvlFp32ZeroOneshot {
         cluster_size, two_shot, err_ptr, deadline_ns);
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-    TensorMatcher({num_tokens, hidden}).with_strides({hidden, 1}).with_dtype<fp32_t>().with_device(device).verify(fp32_acc);
+    TensorMatcher({num_tokens, hidden})
+        .with_strides({hidden, 1})
+        .template with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(fp32_acc);
     CHECK_HOST(reinterpret_cast<uintptr_t>(fp32_acc.data_ptr()) % 16 == 0) << "fp32_acc must be 16-byte aligned";
     const __nv_bfloat16* shared_ptr = nullptr;
     if (shared_output.has_value()) {

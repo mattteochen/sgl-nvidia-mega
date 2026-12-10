@@ -241,7 +241,18 @@ def _planned(
         return None, f"weight is {weight.dtype} {tuple(weight.shape)}, not 2-D BF16"
     if getattr(module, "bias", None) is not None:
         return None, "the module has a bias"
-    e = plan.entry(role, tuple(weight.shape), target.gemm_plan)
+    gemm_plan = target.gemm_plan
+    if (
+        role == "router"
+        and target.sm == (10, 7)
+        and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_RUBIN_ROUTER_SPLITK", "0")
+        == "1"
+    ):
+        router_entries = tuple(
+            e for e in plan.PLAN if e.role == "router" and e.shape == (256, 6144)
+        )
+        gemm_plan = router_entries + gemm_plan
+    e = plan.entry(role, tuple(weight.shape), gemm_plan)
     if e is None:
         return None, f"no measured plan for (N={weight.shape[0]}, K={weight.shape[1]})"
     if not e.preferred and not _unit_listed(role):

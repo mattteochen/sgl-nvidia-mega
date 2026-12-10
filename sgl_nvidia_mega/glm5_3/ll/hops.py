@@ -453,7 +453,7 @@ class LlHopFamily:
         if (
             os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_HOP_MOE", "1") != "1"
             or self.world != 4
-            or self.sm != (10, 3)
+            or self.sm not in ((10, 3), (10, 7))
             or self.model is None
             or not any(1 <= w <= 8 for w in widths)
         ):

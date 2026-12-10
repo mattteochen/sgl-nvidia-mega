@@ -550,7 +550,7 @@ class SparseMlaFdFamily:
     def _compile_uv16(self, widths: Sequence[int]) -> None:
         if (
             self.heads != 16
-            or tuple(self.profile.sm) != (10, 3)
+            or tuple(self.profile.sm) not in ((10, 3), (10, 7))
             or os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_UV_PROJ", "1") == "0"
         ):
             return
