@@ -68,7 +68,12 @@ SGLANG_READS = {
     "srt/layers/attention/linear/utils.py": (
         "select_verify_intermediate_state_indices",
     ),
-    "srt/layers/attention/mamba/mamba2_metadata.py": ("mamba_cache_indices",),
+    "srt/layers/attention/mamba/mamba2_metadata.py": (
+        "mamba_cache_indices",
+        "request_units",
+        "verify_scratch_rows",
+    ),
+    "srt/mem_cache/memory_pool.py": ("replayssm_request_ring",),
     "srt/layers/cp/interleave.py": (
         "cp_interleave_to_sequence_order",
         "cp_sequence_to_interleave_order",
@@ -877,8 +882,12 @@ def _kda_verify_handback_reason(
         return "missing_replayssm_rawv"
     if getattr(forward_batch, "ragged_verify_layout", None) is not None:
         return "ragged_verify_layout"
-    if backend.state_pool is not None and backend.state_pool.replayssm_request_ring:
-        return "replayssm_request_ring"
+    if (
+        backend.state_pool is not None
+        and backend.state_pool.replayssm_request_ring
+        and backend.forward_metadata.request_units is None
+    ):
+        return "missing_replayssm_ring_indices"
     if backend.forward_metadata.retrieve_parent_token is not None:
         return "retrieve_parent_token"
     draft_token_num = int(forward_batch.spec_info.draft_token_num)
@@ -926,11 +935,17 @@ def _around_kda_forward_target_verify(
     num_req = seq_len // draft_token_num
     cache_indices = fm.mamba_cache_indices
     query_start_loc = fm.query_start_loc
+    ring_indices = (
+        fm.request_units[:num_req]
+        if self.state_pool is not None and self.state_pool.replayssm_request_ring
+        else None
+    )
     intermediate_state_indices = select_verify_intermediate_state_indices(
         self.verify_intermediate_state_indices,
         forward_batch.req_pool_indices,
         lambda: cache_indices[: query_start_loc.shape[0] - 1] >= 0,
         self.req_to_token_pool.size,
+        fm.verify_scratch_rows,
     )
     conv_states = mamba_cache_params.conv[0]
     ssm_states = mamba_cache_params.temporal
@@ -953,6 +968,7 @@ def _around_kda_forward_target_verify(
         rings=rings,
         cu_seqlens=query_start_loc,
         query_width=draft_token_num,
+        ring_indices=ring_indices,
     )
     _KDA_CLUSTER_CONSUMED.add(attn_key)
     _record_invocation("kda_cluster")

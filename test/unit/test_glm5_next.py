@@ -1007,7 +1007,7 @@ def test_linear_attn_handback_reasons_logged_once(case, expected_substr, caplog)
     [
         ("no_rawv", "missing_replayssm_rawv"),
         ("ragged", "ragged_verify_layout"),
-        ("request_ring", "replayssm_request_ring"),
+        ("missing_ring_indices", "missing_replayssm_ring_indices"),
         ("parent_token", "retrieve_parent_token"),
         ("bad_shape", "invalid_verify_shape"),
     ],
@@ -1027,10 +1027,17 @@ def test_kda_verify_handback_reasons_materialize_a_full_and_log_once(
     )
     backend = SimpleNamespace(
         forward_metadata=SimpleNamespace(
-            retrieve_parent_token=torch.zeros(1) if case == "parent_token" else None
+            retrieve_parent_token=torch.zeros(1) if case == "parent_token" else None,
+            request_units=(
+                None
+                if case == "missing_ring_indices"
+                else torch.tensor([3], dtype=torch.int32)
+            ),
         ),
         state_layer_cache=lambda lid: cache_params,
-        state_pool=SimpleNamespace(replayssm_request_ring=(case == "request_ring")),
+        state_pool=SimpleNamespace(
+            replayssm_request_ring=(case == "missing_ring_indices")
+        ),
     )
     fb = SimpleNamespace(
         ragged_verify_layout=object() if case == "ragged" else None,
@@ -1080,6 +1087,295 @@ def test_kda_verify_handback_reasons_materialize_a_full_and_log_once(
         if "slot kda_cluster handing back" in r.message and expected_substr in r.message
     ]
     assert len(matching) == 1, matching
+
+
+@pytest.mark.parametrize(
+    "request_ring,verify_scratch_rows",
+    [
+        (False, None),
+        (True, None),
+        (True, torch.tensor([11, 0], dtype=torch.int32)),
+    ],
+)
+def test_kda_verify_threads_request_ring_indices_and_preserves_slot_mode(
+    request_ring, verify_scratch_rows
+):
+    layer = SimpleNamespace(layer_id=0, num_v_heads=2, head_v_dim=4)
+    f_a = torch.ones((10, 4))
+    g_a = torch.ones((10, 4))
+    calls = []
+
+    def _forward_verify(**kwargs):
+        calls.append(kwargs)
+        return torch.zeros((10, 8)), "kda_cluster_c4"
+
+    router = SimpleNamespace(
+        f_b_weight=torch.ones((8, 4)),
+        forward_verify=_forward_verify,
+    )
+    runtime_hooks._ACTIVE_SLOTS.add("kda_cluster")
+    runtime_hooks._KDA_CLUSTER_INPUTS[id(layer)] = (router, f_a, g_a)
+
+    cache_indices = torch.tensor([7, 9, 0], dtype=torch.int32)
+    default_scratch = torch.tensor([0, 1, 2], dtype=torch.int32)
+    request_units = torch.tensor([11, -1, -1], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 5, 10], dtype=torch.int32)
+    conv_window = torch.zeros(1)
+    rings = tuple(torch.zeros(1) for _ in range(4))
+    cache_params = SimpleNamespace(
+        conv=(torch.zeros(1),),
+        temporal=torch.zeros(1),
+        intermediate_conv_window=(conv_window,),
+        replayssm_rawv=rings[0],
+        replayssm_rawk=rings[1],
+        replayssm_g=rings[2],
+        replayssm_beta=rings[3],
+    )
+    backend = SimpleNamespace(
+        forward_metadata=SimpleNamespace(
+            mamba_cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            retrieve_parent_token=None,
+            request_units=request_units if request_ring else None,
+            verify_scratch_rows=verify_scratch_rows,
+        ),
+        verify_intermediate_state_indices=default_scratch,
+        req_to_token_pool=SimpleNamespace(size=16),
+        state_layer_cache=lambda lid: cache_params,
+        state_pool=SimpleNamespace(replayssm_request_ring=request_ring),
+    )
+    fb = SimpleNamespace(
+        ragged_verify_layout=None,
+        spec_info=SimpleNamespace(draft_token_num=5),
+        req_pool_indices=torch.tensor([11, 0], dtype=torch.int32),
+    )
+
+    orig_calls = 0
+
+    def _orig(*args, **kwargs):
+        nonlocal orig_calls
+        orig_calls += 1
+        return "orig"
+
+    seen_scratch_arg = []
+
+    def _fake_select(default_idx, req_idx, valid_fn, pool_size, req_scratch=None):
+        seen_scratch_arg.append(req_scratch)
+        return req_scratch if req_scratch is not None else default_idx
+
+    fake_utils = SimpleNamespace(select_verify_intermediate_state_indices=_fake_select)
+    with patch.dict(
+        sys.modules, {"sglang.srt.layers.attention.linear.utils": fake_utils}
+    ):
+        out = runtime_hooks._around_kda_forward_target_verify(
+            _orig,
+            backend,
+            layer,
+            fb,
+            torch.zeros((10, 24)),
+            f_a.unsqueeze(0),
+            torch.zeros((1, 10, 2)),
+        )
+
+    assert orig_calls == 0
+    assert out.shape == (1, 10, 2, 4)
+    assert id(layer) in runtime_hooks._KDA_CLUSTER_CONSUMED
+    assert runtime_hooks.slot_invocation_counts().get("kda_cluster") == 1
+    assert len(calls) == 1
+    assert seen_scratch_arg == [verify_scratch_rows]
+    assert torch.equal(calls[0]["state_slots"], cache_indices[:2])
+    expected_scratch = (
+        verify_scratch_rows[:2]
+        if verify_scratch_rows is not None
+        else default_scratch[:2]
+    )
+    assert torch.equal(calls[0]["scratch_rows"], expected_scratch)
+    if request_ring:
+        assert torch.equal(calls[0]["ring_indices"], request_units[:2])
+    else:
+        assert calls[0]["ring_indices"] is None
+
+
+def test_kda_router_and_executor_forward_ring_indices_separately():
+    heads, dim, requests, query_width = 2, 256, 2, 5
+    tokens = requests * query_width
+    router = kda_integration.KdaClusterVerifyRouter.__new__(
+        kda_integration.KdaClusterVerifyRouter
+    )
+    router.heads = heads
+    router.head_dim = 128
+    router.dim = dim
+    router.lower_bound = -5.0
+    router.eps = 1e-5
+    router.f_b_weight = torch.zeros((dim, 128), dtype=torch.bfloat16)
+    router.g_b_weight = torch.zeros((dim, 128), dtype=torch.bfloat16)
+    router.onorm_weight_fp32 = torch.ones((128,), dtype=torch.float32)
+    router.conv_weights_2d = torch.zeros((3 * dim, 4), dtype=torch.float32)
+    router.a_log_1d = torch.zeros((heads,), dtype=torch.float32)
+    router.dt_bias_1d = torch.zeros((dim,), dtype=torch.float32)
+
+    executor_calls = []
+
+    class _FakeExecutor:
+        def run(self, *args, **kwargs):
+            executor_calls.append(kwargs)
+            return torch.zeros((tokens, dim), dtype=torch.bfloat16)
+
+    router.executor = _FakeExecutor()
+
+    state_slots = torch.tensor([7, 9, 0], dtype=torch.int32)
+    scratch_rows = torch.tensor([0, 1, 2], dtype=torch.int32)
+    ring_indices = torch.tensor([11, -1, -1], dtype=torch.int32)
+    common_kw = dict(
+        mixed_qkv=torch.zeros((tokens, 3 * dim), dtype=torch.bfloat16),
+        f_a=torch.zeros((tokens, 128), dtype=torch.bfloat16),
+        g_a=torch.zeros((tokens, 128), dtype=torch.bfloat16),
+        beta=torch.zeros((tokens, heads), dtype=torch.bfloat16),
+        conv_state=torch.zeros((16, 3, 3 * dim), dtype=torch.bfloat16),
+        ssm_state=torch.zeros((16, heads, 128, 128), dtype=torch.float32),
+        state_slots=state_slots,
+        scratch_rows=scratch_rows,
+        conv_window=torch.zeros((4, query_width, 3, 3 * dim), dtype=torch.bfloat16),
+        rings=(
+            torch.zeros((16, heads, query_width, 128), dtype=torch.bfloat16),
+            torch.zeros((16, heads, query_width, 128), dtype=torch.bfloat16),
+            torch.zeros((16, heads, query_width, 128), dtype=torch.float32),
+            torch.zeros((16, heads, query_width), dtype=torch.float32),
+        ),
+        cu_seqlens=torch.tensor([0, 5, 10], dtype=torch.int32),
+        query_width=query_width,
+    )
+
+    # Cluster path forwards ring_indices verbatim (both None and separate tensor).
+    _, tag = router.forward_verify(
+        **common_kw, ring_indices=ring_indices, force_schedule=(0, 8, 0, 4)
+    )
+    assert tag == "kda_cluster_c4"
+    assert torch.equal(executor_calls[0]["ring_indices"], ring_indices)
+
+    _, _ = router.forward_verify(
+        **common_kw, ring_indices=None, force_schedule=(0, 8, 0, 4)
+    )
+    assert executor_calls[1]["ring_indices"] is None
+
+    # C=1 fall-through forwards ring_indices[:requests] to fused_kda_decode_mtp_dspark.
+    dspark_calls = []
+
+    def _fake_dspark(**kwargs):
+        dspark_calls.append(kwargs)
+        return torch.zeros((1, tokens, heads, 128), dtype=torch.bfloat16)
+
+    fake_mod = SimpleNamespace(fused_kda_decode_mtp_dspark=_fake_dspark)
+    with patch.dict(
+        sys.modules, {"sglang.kernels.ops.attention.kda_decode_mtp": fake_mod}
+    ):
+        _, tag_ring = router.forward_verify(
+            **common_kw, ring_indices=ring_indices, allow_cluster=False
+        )
+        _, tag_slot = router.forward_verify(
+            **common_kw, ring_indices=None, allow_cluster=False
+        )
+    assert tag_ring == "kda_decode_mtp_fused_onorm"
+    assert tag_slot == "kda_decode_mtp_fused_onorm"
+    assert torch.equal(dspark_calls[0]["replayssm_ring_indices"], ring_indices[:2])
+    assert torch.equal(dspark_calls[0]["intermediate_state_indices"], scratch_rows[:2])
+    assert dspark_calls[1]["replayssm_ring_indices"] is None
+
+    # PreparedGlmKdaVerify binds args[23] to ring_indices[:requests] when provided,
+    # state_slots[:requests] placeholder otherwise, and fails fast on invalid inputs.
+    exe = kda_verify.PreparedGlmKdaVerify.__new__(kda_verify.PreparedGlmKdaVerify)
+    exe.heads = heads
+    exe.dim = dim
+    exe.device = SimpleNamespace(index=0)
+    exe.has_bias = False
+    exe.conv_dim_first = False
+    exe.gate_mode = 0
+    exe.fast_math = False
+    exe.zero_slot_valid = True
+    exe.weights = (
+        torch.zeros((3, 4, dim), dtype=torch.float32),
+        torch.zeros((dim,), dtype=torch.float32),
+        router.f_b_weight,
+        router.a_log_1d,
+        router.dt_bias_1d,
+        router.onorm_weight_fp32,
+    )
+    exe.scalars = (-5.0, 128**-0.5, 1e-5)
+
+    compile_flags = []
+    launch_args = []
+
+    def _fake_compile(*args):
+        compile_flags.append(args[9])
+        return lambda *a: launch_args.append(a)
+
+    fake_deps = (
+        None,
+        None,
+        None,
+        None,
+        None,
+        lambda t: tuple(t.shape),
+        lambda dev: "stream",
+        lambda t, align: t,
+    )
+    with (
+        patch.object(kda_verify, "_cute_deps", return_value=fake_deps),
+        patch.object(
+            kda_verify, "_compile_verify_executable", side_effect=_fake_compile
+        ),
+    ):
+        run_kw = dict(
+            conv_state=common_kw["conv_state"],
+            ssm_state=common_kw["ssm_state"],
+            state_slots=state_slots,
+            scratch_rows=scratch_rows,
+            conv_window=common_kw["conv_window"],
+            rings=common_kw["rings"],
+            query_width=query_width,
+            schedule=(0, 8, 0, 4),
+        )
+        exe.run(
+            common_kw["mixed_qkv"],
+            common_kw["f_a"],
+            common_kw["beta"],
+            torch.zeros((tokens, dim), dtype=torch.bfloat16),
+            ring_indices=ring_indices,
+            **run_kw,
+        )
+        exe.run(
+            common_kw["mixed_qkv"],
+            common_kw["f_a"],
+            common_kw["beta"],
+            torch.zeros((tokens, dim), dtype=torch.bfloat16),
+            ring_indices=None,
+            **run_kw,
+        )
+        with pytest.raises(ValueError, match="ring_indices"):
+            exe.run(
+                common_kw["mixed_qkv"],
+                common_kw["f_a"],
+                common_kw["beta"],
+                torch.zeros((tokens, dim), dtype=torch.bfloat16),
+                ring_indices=ring_indices.to(torch.int64),
+                **run_kw,
+            )
+        with pytest.raises(ValueError, match="ring_indices"):
+            exe.run(
+                common_kw["mixed_qkv"],
+                common_kw["f_a"],
+                common_kw["beta"],
+                torch.zeros((tokens, dim), dtype=torch.bfloat16),
+                ring_indices=ring_indices[:1],
+                **run_kw,
+            )
+
+    assert compile_flags == [True, False]
+    # args[8] = state_slots, args[17] = scratch_rows, args[23] = ring_indices
+    assert torch.equal(launch_args[0][8], state_slots[:2])
+    assert torch.equal(launch_args[0][17], scratch_rows[:2])
+    assert torch.equal(launch_args[0][23], ring_indices[:2])
+    assert torch.equal(launch_args[1][23], state_slots[:2])
 
 
 def test_no_sglang_opt_env_flags_in_glm5_next_package():

@@ -210,8 +210,9 @@ class PreparedGlmKdaVerify:
         onorm_g   : BF16 [M, D]     (from g_b_proj)
 
     Fuses f_b_proj (warp 4 MMA + safe-gate + DSMEM decay multicast) and gated o_norm.
-    Persistent conv_state and ssm_state are read-only; writes conv_window and the
-    4 ReplaySSM rings (optionally indexed by scratch_rows when separate_ring_index=True).
+    Persistent conv_state and ssm_state are read-only; writes conv_window (indexed by
+    scratch_rows) and the 4 ReplaySSM rings (indexed by ring_indices when provided,
+    otherwise state_slots).
     """
 
     def __init__(
@@ -227,7 +228,6 @@ class PreparedGlmKdaVerify:
         conv_dim_first: bool = False,
         gate_mode: int = 0,
         fast_math: bool = False,
-        separate_ring_index: bool = False,
         zero_slot_valid: bool = True,
     ):
         self.heads = int(a_log.numel())
@@ -237,7 +237,6 @@ class PreparedGlmKdaVerify:
         self.conv_dim_first = bool(conv_dim_first)
         self.gate_mode = int(gate_mode)
         self.fast_math = bool(fast_math)
-        self.separate_ring_index = bool(separate_ring_index)
         self.zero_slot_valid = bool(zero_slot_valid)
 
         conv_w = decode_conv_weight(conv_weight)
@@ -279,6 +278,7 @@ class PreparedGlmKdaVerify:
         scratch_rows: torch.Tensor,
         conv_window: torch.Tensor,
         rings: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        ring_indices: Optional[torch.Tensor] = None,
     ):
         conv = conv_state if self.conv_dim_first else conv_state.transpose(-1, -2)
         w, bias, fb, a_log, dt, norm = self.weights
@@ -300,6 +300,7 @@ class PreparedGlmKdaVerify:
             scratch_rows,
             conv_window.transpose(-1, -2),
             *rings,
+            ring_indices if ring_indices is not None else state_slots,
         )
 
     def run(
@@ -317,6 +318,7 @@ class PreparedGlmKdaVerify:
         conv_window: torch.Tensor,
         rings: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         query_width: int,
+        ring_indices: Optional[torch.Tensor] = None,
         schedule: Optional[Tuple[int, ...]] = None,
     ) -> torch.Tensor:
         total_tokens = mixed_qkv.shape[0]
@@ -325,6 +327,14 @@ class PreparedGlmKdaVerify:
                 f"Dense verify requires total_tokens ({total_tokens}) % query_width ({query_width}) == 0"
             )
         requests = total_tokens // query_width
+        separate_ring_index = ring_indices is not None
+        if separate_ring_index and (
+            ring_indices.dtype != torch.int32 or ring_indices.numel() < requests
+        ):
+            raise ValueError(
+                "ring_indices must be an int32 tensor with at least "
+                f"{requests} entries, got {ring_indices.dtype}{tuple(ring_indices.shape)}"
+            )
         if schedule is None:
             schedule = select_verify_schedule(
                 self.heads, requests, query_width, self.device
@@ -354,6 +364,7 @@ class PreparedGlmKdaVerify:
             scratch_rows=scratch_rows[:requests],
             conv_window=conv_window,
             rings=rings,
+            ring_indices=ring_indices[:requests] if separate_ring_index else None,
         )
         _, _, _, _, _, layout, stream, to_cute = _cute_deps()
         specs = tuple(layout(t) for t in ops)
@@ -367,7 +378,7 @@ class PreparedGlmKdaVerify:
             self.device.index,
             tuple(schedule),
             self.fast_math,
-            self.separate_ring_index,
+            separate_ring_index,
             self.zero_slot_valid,
         )
         views = tuple(to_cute(t, 16) for t in ops)

@@ -129,12 +129,13 @@ class KdaClusterSplit:
        15: eps          Float32 scalar (1e-5 for GLM-5.3-Flash)
        16: f_b_weight   [D, 128] BF16
       When replayssm=True:
-       17: scratch_rows [B_req] Int32 (intermediate_state_indices / ring slot if separate)
+       17: scratch_rows [B_req] Int32 (intermediate_state_indices for conv_window)
        18: conv_window  [spec_rows, Qcap, 3*D, 3] BF16
        19: ring_rawv    [S_ring, H, L, 128] BF16
        20: ring_rawk    [S_ring, H, L, 128] BF16
        21: ring_g       [S_ring, H, L, 128] FP32
        22: ring_beta    [S_ring, H, L] FP32
+       23: ring_indices [B_req] Int32 (ReplaySSM ring row when separate_ring_index=True)
     """
 
     def __init__(
@@ -223,6 +224,7 @@ class KdaClusterSplit:
             slot = slots[request]
             conv_slot, offset = slot, 0
             scratch_row = args[17][request]
+            ring_slot = args[23][request] if self.separate_ring_index else slot
         elif cutlass.const_expr(T == 1):
             slot = slots[token]
             conv_slot, offset, writes = slot, 0, [slot]
@@ -235,6 +237,8 @@ class KdaClusterSplit:
         padded = slot < 0 if (self.replayssm or self.zero_slot_valid) else slot <= 0
         if cutlass.const_expr(self.replayssm):
             padded = padded | (scratch_row < 0)
+            if cutlass.const_expr(self.separate_ring_index):
+                padded = padded | (ring_slot < 0)
 
         if padded:
             cute.arch.griddepcontrol_wait()
@@ -330,7 +334,7 @@ class KdaClusterSplit:
                 if cutlass.const_expr(self.owned_tokens):
                     betas, gates, inputs = self.owned_prologue(
                         args,
-                        (token, slot, scratch_row, partition, head, thread, lane),
+                        (token, ring_slot, scratch_row, partition, head, thread, lane),
                         (taps, coeff, dim, qk_channel, value_channel, value_base),
                         (shared_q, shared_k, shared_v, reductions, qk_barrier),
                     )
@@ -407,9 +411,6 @@ class KdaClusterSplit:
                         if cutlass.const_expr(not defer_norm_gate):
                             gates[t] = act(4 * T + t, Float32(gates[t]))
                         if cutlass.const_expr(self.replayssm):
-                            ring_slot = (
-                                scratch_row if self.separate_ring_index else slot
-                            )
                             if partition == 0:
                                 args[20][Int64(ring_slot), head, t, thread] = BFloat16(
                                     k
@@ -585,7 +586,7 @@ class KdaClusterSplit:
         """Token-owned prologue (ReplaySSM, T == cluster)."""
         T: cutlass.Constexpr = self.tokens
         x, beta, gate, scale = args[0], args[5], args[11], args[14]
-        token, slot, scratch_row, own, head, thread, lane = ids
+        token, ring_slot, scratch_row, own, head, thread, lane = ids
         taps, coeff, dim, qk_channel, value_channel, value_base = conv
         shared_q, shared_k, shared_v, reductions, qk_barrier = shared
         warp = thread // 32
@@ -633,7 +634,6 @@ class KdaClusterSplit:
             act = sigmoids(raw)
         q, k = acc[0] * act[0], acc[1] * act[1]
         betas = [act[2 + T + t] for t in range(T)]
-        ring_slot = scratch_row if self.separate_ring_index else slot
         args[20][Int64(ring_slot), head, own, thread] = BFloat16(k)
         if thread == 0:
             args[22][Int64(ring_slot), head, own] = act[3 + 2 * T]
@@ -938,6 +938,10 @@ class KdaClusterSplit:
             targets,
         )
         quarter = lane & 3
+        if cutlass.const_expr(self.replayssm):
+            ring_slot = Int64(
+                args[23][request] if self.separate_ring_index else args[8][request]
+            )
         for i in cutlass.range_constexpr(len(features)):
             tile, e = i // 2, (i % 2) * 2
             for column in cutlass.range_constexpr(2):
@@ -955,14 +959,9 @@ class KdaClusterSplit:
                 pointer = shared_decay.iterator + offset
                 if token < self.tokens:
                     if cutlass.const_expr(self.replayssm):
-                        ring_slot = (
-                            args[17][request]
-                            if self.separate_ring_index
-                            else args[8][request]
+                        args[21][ring_slot, head, token, value_base + features[i]] = (
+                            log_decay
                         )
-                        args[21][
-                            Int64(ring_slot), head, token, value_base + features[i]
-                        ] = log_decay
                     for rank in cutlass.range_constexpr(self.cluster):
                         store_async_dsmem(pointer, decay, barrier, rank)
 

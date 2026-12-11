@@ -25,7 +25,10 @@ from .verify import PreparedGlmKdaVerify, select_verify_schedule
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
-    "kernels/ops/attention/kda_decode_mtp.py": ("fused_kda_decode_mtp_dspark",),
+    "kernels/ops/attention/kda_decode_mtp.py": (
+        "fused_kda_decode_mtp_dspark",
+        "fused_kda_decode_mtp_dspark(replayssm_ring_indices)",
+    ),
 }
 
 logger = logging.getLogger(__name__)
@@ -59,7 +62,6 @@ class KdaClusterVerifyRouter:
         conv_dim_first: bool = False,
         gate_mode: int = 0,
         fast_math: bool = False,
-        separate_ring_index: bool = False,
     ):
         self.heads = int(a_log.numel())
         self.head_dim = 128
@@ -78,7 +80,6 @@ class KdaClusterVerifyRouter:
         self.dt_bias_1d = dt_bias.detach().reshape(-1).contiguous()
 
         self.fast_math = bool(fast_math)
-        self.separate_ring_index = bool(separate_ring_index)
         self.executor = PreparedGlmKdaVerify(
             conv_weight=conv_weight,
             f_b_weight=self.f_b_weight,
@@ -90,7 +91,6 @@ class KdaClusterVerifyRouter:
             conv_dim_first=conv_dim_first,
             gate_mode=gate_mode,
             fast_math=self.fast_math,
-            separate_ring_index=self.separate_ring_index,
             zero_slot_valid=True,
         )
 
@@ -126,6 +126,7 @@ class KdaClusterVerifyRouter:
         rings: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         cu_seqlens: torch.Tensor,
         query_width: int,
+        ring_indices: Optional[torch.Tensor] = None,
         force_schedule: Optional[Tuple[int, ...]] = None,
         allow_cluster: bool = True,
     ) -> Tuple[torch.Tensor, str]:
@@ -168,6 +169,7 @@ class KdaClusterVerifyRouter:
                 conv_window=conv_window,
                 rings=rings,
                 query_width=query_width,
+                ring_indices=ring_indices,
                 schedule=schedule,
             )
             return out, f"kda_cluster_c{schedule[3]}"
@@ -197,10 +199,6 @@ class KdaClusterVerifyRouter:
         ic_q, ic_k, ic_v = ic_t.split([d, d, d], dim=-2)
         beta_3d = beta.unsqueeze(0) if beta.ndim == 2 else beta
 
-        extra_kw = {}
-        if self.separate_ring_index:
-            extra_kw["replayssm_ring_indices"] = scratch_rows[:requests]
-
         out_4d = fused_kda_decode_mtp_dspark(
             x_q=x_q,
             x_k=x_k,
@@ -229,10 +227,12 @@ class KdaClusterVerifyRouter:
             replayssm_rawk=rings[1],
             replayssm_g=rings[2],
             replayssm_beta=rings[3],
+            replayssm_ring_indices=(
+                ring_indices[:requests] if ring_indices is not None else None
+            ),
             onorm_gate=onorm_g.reshape(1, total_tokens, h, 128),
             onorm_weight=self.onorm_weight_fp32,
             onorm_eps=self.eps,
-            **extra_kw,
         )
         return out_4d.reshape(total_tokens, d), "kda_decode_mtp_fused_onorm"
 
